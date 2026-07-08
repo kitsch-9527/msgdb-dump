@@ -197,15 +197,39 @@ func scanWINEVTPublishers() ([]ProviderInfo, error) {
 
 // readRegExpandString reads a registry string value, expanding %VAR%
 // references if the value is REG_EXPAND_SZ.
+// Uses manual %VAR% expansion (unlike os.Expand which uses $VAR syntax).
 func readRegExpandString(k registry.Key, name string) string {
 	s, valType, err := k.GetStringValue(name)
 	if err != nil {
 		return ""
 	}
 	if valType == registry.EXPAND_SZ {
-		return os.Expand(s, os.Getenv)
+		return expandWindowsVars(s)
 	}
 	return s
+}
+
+// expandWindowsVars replaces %VAR% patterns (Windows-style) with environment
+// variable values, matching Rust's resolve_env_vars behavior.
+func expandWindowsVars(s string) string {
+	var result strings.Builder
+	result.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '%' {
+			end := strings.IndexByte(s[i+1:], '%')
+			if end >= 0 {
+				varName := s[i+1 : i+1+end]
+				if val, ok := os.LookupEnv(varName); ok {
+					result.WriteString(val)
+				}
+				i += 2 + end // skip %VAR%
+				continue
+			}
+		}
+		result.WriteByte(s[i])
+		i++
+	}
+	return result.String()
 }
 
 // readRegString reads a REG_SZ value without environment expansion.

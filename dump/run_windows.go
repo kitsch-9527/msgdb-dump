@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kitsch-9527/msgdb-dump/schema"
+	"github.com/kitsch-9527/wcorefx/fs"
 	"github.com/kitsch-9527/wcorefx/reg"
 	"golang.org/x/sys/windows/registry"
 
@@ -120,10 +121,12 @@ func RunDump(args *DumpArgs) error {
 	// 6. Group by unique DLL (skip non-existent paths)
 	dllMap := make(map[string][]ProviderInfo)
 	for _, p := range filtered {
-		if _, err := os.Stat(p.DLLPath); os.IsNotExist(err) {
+
+		dllPath := fs.NormalizePath(p.DLLPath)
+		if _, err := os.Stat(dllPath); os.IsNotExist(err) {
 			continue
 		}
-		dllMap[p.DLLPath] = append(dllMap[p.DLLPath], p)
+		dllMap[dllPath] = append(dllMap[dllPath], p)
 	}
 	totalDLLs := len(dllMap)
 	fmt.Printf("[info] unique DLLs: %d\n", totalDLLs)

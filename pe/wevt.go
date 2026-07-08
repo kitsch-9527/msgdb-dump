@@ -3,7 +3,57 @@ package pe
 import (
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
+
+// hasEmbeddedNULLE detects if data appears to be UTF-16LE encoded by checking
+// for NUL bytes at odd byte positions (1, 3, 5...). In UTF-16LE, ASCII-range
+// characters have the high byte = 0x00. Data that is entirely ASCII-range
+// (never needs multi-byte sequences) appears as <byte, 0x00, byte, 0x00, ...>.
+//
+// Pure UTF-8 text never has embedded NUL bytes, so this is a reliable heuristic.
+func hasEmbeddedNULLE(data []byte) bool {
+	if len(data) < 4 {
+		return false
+	}
+	// Check if odd-indexed bytes are NUL for at least the first 32 bytes or 50%
+	for i := 1; i < len(data) && i < 64; i += 2 {
+		if data[i] != 0 {
+			return false
+		}
+	}
+	// Also verify that the even-indexed bytes are non-zero (actual content)
+	for i := 0; i < len(data) && i < 64; i += 2 {
+		if data[i] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeUTF16LE converts raw UTF-16LE bytes to a Go string, truncating at the
+// first null terminator.
+func decodeUTF16LE(data []byte) (string, bool) {
+	if len(data) < 2 || len(data)%2 != 0 {
+		return "", false
+	}
+	words := make([]uint16, len(data)/2)
+	for i := range words {
+		words[i] = uint16(data[i*2]) | uint16(data[i*2+1])<<8
+	}
+	// Truncate at null terminator
+	nullEnd := len(words)
+	for i, c := range words {
+		if c == 0 {
+			nullEnd = i
+			break
+		}
+	}
+	if nullEnd == 0 {
+		return "", false
+	}
+	return string(utf16.Decode(words[:nullEnd])), true
+}
 
 // extractAttrValue extracts an attribute value from an XML-ish tag.
 // Looks for attrName="value" or attrName='value' in a string.
@@ -38,56 +88,47 @@ func extractAttrValue(line, attrName, tagPrefix string) (string, bool) {
 // ParseWEVTTemplate parses WEVT_TEMPLATE XML from raw resource bytes.
 // Returns a map of event_id → {param_index → param_name}.
 // This is a best-effort parse, using the same approach as the Rust reference.
+//
+// Encoding detection order:
+//
+//	1. UTF-16LE with BOM (0xFF 0xFE) — immediate decode
+//	2. UTF-16LE without BOM — detected via embedded NUL bytes at odd positions
+//	3. Plain UTF-8 — valid UTF-8 byte sequences
+//	4. Fallback — raw bytes as string
 func ParseWEVTTemplate(data []byte) map[string]map[string]string {
 	if len(data) == 0 {
 		return nil
 	}
 
-	// Try UTF-8 first
-	content := string(data)
-	if !strings.HasPrefix(strings.TrimSpace(content), "<") {
-		// Try UTF-16LE
-		if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
-			// UTF-16LE with BOM
-			words := make([]uint16, len(data)/2)
-			for i := 0; i < len(words); i++ {
-				words[i] = uint16(data[i*2]) | uint16(data[i*2+1])<<8
-			}
-			nullEnd := len(words)
-			for i, c := range words {
-				if c == 0 {
-					nullEnd = i
-					break
-				}
-			}
-			content = string(utf16.Decode(words[:nullEnd]))
-		} else if len(data) >= 2 {
-			// Maybe UTF-16LE without BOM — try decoding and check if result looks like XML
-			words := make([]uint16, len(data)/2)
-			for i := 0; i < len(words); i++ {
-				words[i] = uint16(data[i*2]) | uint16(data[i*2+1])<<8
-			}
-			nullEnd := len(words)
-			for i, c := range words {
-				if c == 0 {
-					nullEnd = i
-					break
-				}
-			}
-			decoded := string(utf16.Decode(words[:nullEnd]))
-			if strings.HasPrefix(strings.TrimSpace(decoded), "<") || strings.Contains(decoded, "<template") {
-				content = decoded
-			} else {
-				return nil
-			}
-		} else {
-			// Try treating as UTF-8 directly (fallback for short data)
-			if !strings.HasPrefix(strings.TrimSpace(content), "<") {
-				return nil
-			}
+	var content string
+
+	// 1. UTF-16LE with BOM
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+		if decoded, ok := decodeUTF16LE(data[2:]); ok {
+			content = decoded
 		}
+		return parseWEVTXMLStr(content)
 	}
 
+	// 2. UTF-16LE without BOM — detect via NUL bytes at odd positions
+	if hasEmbeddedNULLE(data) {
+		if decoded, ok := decodeUTF16LE(data); ok {
+			content = decoded
+			if strings.HasPrefix(strings.TrimSpace(content), "<") || strings.Contains(content, "<template") {
+				return parseWEVTXMLStr(content)
+			}
+		}
+		return nil // decoded but doesn't look like XML
+	}
+
+	// 3. Plain UTF-8
+	if utf8.Valid(data) {
+		content = string(data)
+		return parseWEVTXMLStr(content)
+	}
+
+	// 4. Fallback: raw bytes
+	content = string(data)
 	return parseWEVTXMLStr(content)
 }
 

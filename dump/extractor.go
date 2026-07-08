@@ -277,10 +277,11 @@ func resolveKeywords(eventKW uint64, kwMap map[uint64]string) string {
 	}
 	var names []string
 	for mask, name := range kwMap {
-		if eventKW&mask != 0 {
+		if eventKW&mask == mask {
 			names = append(names, name)
 		}
 	}
+	sort.Strings(names)
 	return strings.Join(names, ", ")
 }
 

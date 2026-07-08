@@ -1,9 +1,51 @@
 package pe
 
 import (
+	"bytes"
 	"encoding/binary"
 	"unicode/utf16"
+	"unicode/utf8"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
 )
+
+// decodeANSIText decodes ANSI-encoded message text to a Go string.
+//
+// Message table entries with flags&1==0 use the system ANSI code page
+// (typically GBK on Chinese Windows, Windows-1252 on Western systems).
+// Since the DLL's message tables are compiled for a specific locale,
+// this function tries common encodings in order:
+//
+//  1. Valid UTF-8 → use as-is
+//  2. GBK (simplified Chinese) → decode via golang.org/x/text
+//  3. Fallback → raw bytes as string (original behavior)
+func decodeANSIText(data []byte) string {
+	if len(data) == 0 {
+		return ""
+	}
+	// 1. Valid UTF-8 — no conversion needed
+	if utf8.Valid(data) {
+		return string(data)
+	}
+	// 2. Try GBK (common for Chinese Windows message DLLs)
+	decoded, err := decodeGBK(data)
+	if err == nil && utf8.Valid([]byte(decoded)) {
+		return decoded
+	}
+	// 3. Fallback: raw bytes as string
+	return string(data)
+}
+
+// decodeGBK decodes GBK-encoded bytes to UTF-8 using golang.org/x/text.
+func decodeGBK(data []byte) (string, error) {
+	reader := transform.NewReader(bytes.NewReader(data), simplifiedchinese.GBK.NewDecoder())
+	var out bytes.Buffer
+	if _, err := out.ReadFrom(reader); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
 
 // Message resource constants.
 const (
@@ -84,7 +126,7 @@ func ParseMessageTable(data []byte) map[uint32]string {
 					}
 					message = string(utf16.Decode(words[:nullEnd]))
 				} else {
-					// ASCII / ANSI encoding
+					// ANSI encoding (GBK/Windows-1252 - decoded via decodeANSIText)
 					nullEnd := len(textBytes)
 					for i, b := range textBytes {
 						if b == 0 {
@@ -92,7 +134,7 @@ func ParseMessageTable(data []byte) map[uint32]string {
 							break
 						}
 					}
-					message = string(textBytes[:nullEnd])
+					message = decodeANSIText(textBytes[:nullEnd])
 				}
 			}
 

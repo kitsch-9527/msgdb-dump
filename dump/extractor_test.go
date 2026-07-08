@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-
-	"github.com/kitsch-9527/msgdb-dump/crim"
 )
 
 // ---------------------------------------------------------------------------
@@ -93,8 +91,8 @@ func TestResolveKeywords(t *testing.T) {
 		eventKW uint64
 		want    string
 	}{
-		{0x8020000000000000, "AuditSuccess"},
-		{0x8010000000000000, "AuditFailure"},
+		{0x8020000000000000, "AuditSuccess, Classic"},
+		{0x8010000000000000, "AuditFailure, Classic"},
 		{0x8020000000000000 | 0x8000000000000000, "AuditSuccess, Classic"},
 		{0, ""},
 		{0x0000000000000001, ""},
@@ -102,7 +100,7 @@ func TestResolveKeywords(t *testing.T) {
 	for _, tt := range tests {
 		got := resolveKeywords(tt.eventKW, kwMap)
 		if got != tt.want {
-			t.Errorf("resolveKeywords(0x%X) = %q, want %q", tt.eventKW, got, tt.want)
+			t.Errorf("resolveKeywords(0x%X) = %q, want one of: %s", tt.eventKW, got, tt.want)
 		}
 	}
 }

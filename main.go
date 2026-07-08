@@ -4,13 +4,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/kitsch-9527/msgdb-dump/dump"
 )
 
 func main() {
-	outDir := flag.String("out-dir", "", "output directory (required)")
-	lang := flag.String("lang", "1033", "comma-separated list of LCIDs (e.g. 1033,2052)")
+	exeDir, _ := filepath.Abs(filepath.Dir(os.Args[0]))
+	outDir := flag.String("out-dir", exeDir, "output directory (default: executable directory)")
+	lang := flag.String("lang", "1033,2052", "comma-separated list of LCIDs (e.g. 1033,2052)")
 	providers := flag.String("providers", "", "comma-separated glob patterns to filter providers (empty=all)")
 	splitDLLs := flag.Bool("split-dlls", false, "write per-DLL databases in dlldb/ subdirectory")
 	withWELM := flag.String("with-welm", "", "path to WELM seed database for import")
@@ -18,10 +20,9 @@ func main() {
 	flag.Parse()
 
 	if *outDir == "" {
-		fmt.Fprintln(os.Stderr, "[error] --out-dir is required")
-		flag.Usage()
-		os.Exit(1)
+		*outDir = exeDir
 	}
+	fmt.Printf("[info] output directory: %s\n", *outDir)
 
 	args := &dump.DumpArgs{
 		OutDir:    *outDir,

@@ -1,0 +1,7 @@
+# Compiled binaries
+*.exe
+*.test
+
+# OS junk
+Thumbs.db
+.DS_Store

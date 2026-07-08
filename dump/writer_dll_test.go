@@ -338,6 +338,3 @@ func uint8Ptr(v uint8) *uint8 {
 	return &v
 }
 
-func strPtr(s string) *string {
-	return &s
-}
