@@ -65,7 +65,7 @@ func ExtractSingleDLL(dllPath string, providers []ProviderInfo, langLCIDs, langC
 		result.MessagesByLang["en-US"] = primaryMsgs
 
 		// Try MUI companions for additional languages
-		for i, code := range langCodes {
+		for _, code := range langCodes {
 			if code == "en-US" {
 				continue
 			}

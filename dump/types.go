@@ -42,8 +42,8 @@ type OsInfo struct {
 	Architecture   *string `json:"architecture,omitempty"`
 }
 
-// DllResult holds all data extracted from a single DLL.
-type DllResult struct {
+// DLLResult holds all data extracted from a single DLL.
+type DLLResult struct {
 	DLLName        string                      `json:"dll_name"`
 	DLLPath        string                      `json:"dll_path"`
 	Version        string                      `json:"version"`
