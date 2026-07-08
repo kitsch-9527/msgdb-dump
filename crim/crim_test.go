@@ -197,5 +197,440 @@ func le64(v uint64) []byte {
 	return []byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24), byte(v >> 32), byte(v >> 40), byte(v >> 48), byte(v >> 56)}
 }
 
+// ========== ParseTTBLBlock tests ==========
+
+func TestParseTTBLBlock_basic(t *testing.T) {
+	data := buildRawTTBLBlock(0, "SubjectUserSid", "SubjectUserName")
+
+	result := ParseTTBLBlock(data, 0)
+	if len(result) != 1 {
+		t.Fatalf("got %d templates, want 1", len(result))
+	}
+
+	// TEMP entry is at offset 12
+	params, ok := result[12]
+	if !ok {
+		t.Fatal("missing TEMP entry at offset 12")
+	}
+	if len(params) != 2 {
+		t.Fatalf("got %d params, want 2", len(params))
+	}
+	if params[0].Index != 1 || params[0].Name != "SubjectUserSid" {
+		t.Errorf("params[0] = %+v, want {Index:1 Name:SubjectUserSid}", params[0])
+	}
+	if params[1].Index != 2 || params[1].Name != "SubjectUserName" {
+		t.Errorf("params[1] = %+v, want {Index:2 Name:SubjectUserName}", params[1])
+	}
+}
+
+func TestParseTTBLBlock_empty(t *testing.T) {
+	var data []byte
+	data = append(data, []byte("TTBL")...)
+	data = append(data, le32(12)...) // size = header only
+	data = append(data, le32(0)...)  // temp_count = 0
+
+	result := ParseTTBLBlock(data, 0)
+	if result != nil {
+		t.Fatal("expected nil for empty TTBL")
+	}
+}
+
+func TestParseTTBLBlock_corrupted(t *testing.T) {
+	// Bad signature
+	result := ParseTTBLBlock([]byte("XTBL\x00\x00\x00\x00\x01\x00\x00\x00"), 0)
+	if result != nil {
+		t.Fatal("expected nil for bad sig")
+	}
+	// Truncated (too short for header)
+	result = ParseTTBLBlock([]byte("TTBL\x00\x00"), 0)
+	if result != nil {
+		t.Fatal("expected nil for truncated data")
+	}
+	// temp_count > 4096 (safety bound)
+	var data []byte
+	data = append(data, []byte("TTBL")...)
+	data = append(data, le32(0)...)           // size
+	data = append(data, le32(5000)...)         // temp_count > 4096
+	result = ParseTTBLBlock(data, 0)
+	if result != nil {
+		t.Fatal("expected nil for temp_count > 4096")
+	}
+}
+
+func TestParseTTBLBlock_multipleTEMP(t *testing.T) {
+	enc0 := encodeCRIMString("ParamA")
+	enc1 := encodeCRIMString("ParamB")
+	enc2 := encodeCRIMString("ParamC")
+
+	var data []byte
+	data = append(data, []byte("TTBL")...)
+	data = append(data, le32(0)...) // size placeholder
+	data = append(data, le32(2)...) // temp_count = 2
+
+	// ---- TEMP entry 0 at offset 12: 1 parameter ----
+	temp0Start := len(data) // = 12
+	data = append(data, []byte("TEMP")...)
+	data = append(data, le32(0)...) // temp_size placeholder
+	data = append(data, le32(1)...) // item_desc_count = 1
+	data = append(data, le32(1)...) // item_name_count
+	data = append(data, le32(0)...) // items_offset placeholder
+	data = append(data, make([]byte, 20)...) // padding
+
+	temp0Items := len(data)
+	copy(data[temp0Start+16:temp0Start+20], le32(uint32(temp0Items))) // items_offset
+
+	// Descriptor 0: name_offset points past descriptor
+	nameOff0 := temp0Items + 20
+	data = append(data, make([]byte, 16)...)
+	data = append(data, le32(uint32(nameOff0))...)
+	data = append(data, enc0...)
+
+	// Update TEMP 0 size
+	temp0Size := uint32(len(data) - temp0Start)
+	copy(data[temp0Start+4:temp0Start+8], le32(temp0Size))
+
+	// ---- TEMP entry 1: 2 parameters ----
+	temp1Start := len(data)
+	data = append(data, []byte("TEMP")...)
+	data = append(data, le32(0)...) // temp_size placeholder
+	data = append(data, le32(2)...) // item_desc_count = 2
+	data = append(data, le32(2)...) // item_name_count
+	data = append(data, le32(0)...) // items_offset placeholder
+	data = append(data, make([]byte, 20)...) // padding
+
+	temp1Items := len(data)
+	copy(data[temp1Start+16:temp1Start+20], le32(uint32(temp1Items)))
+
+	nameOff1 := temp1Items + 40 // after 2 descriptors
+	nameOff2 := nameOff1 + len(enc1)
+
+	// Descriptor 0 for TEMP 1
+	data = append(data, make([]byte, 16)...)
+	data = append(data, le32(uint32(nameOff1))...)
+	// Descriptor 1 for TEMP 1
+	data = append(data, make([]byte, 16)...)
+	data = append(data, le32(uint32(nameOff2))...)
+
+	data = append(data, enc1...)
+	data = append(data, enc2...)
+
+	// Update TEMP 1 size
+	temp1Size := uint32(len(data) - temp1Start)
+	copy(data[temp1Start+4:temp1Start+8], le32(temp1Size))
+
+	// Update TTBL size
+	copy(data[4:8], le32(uint32(len(data))))
+
+	result := ParseTTBLBlock(data, 0)
+	if len(result) != 2 {
+		t.Fatalf("got %d templates, want 2", len(result))
+	}
+
+	// Verify TEMP 0
+	params0, ok := result[uint32(temp0Start)]
+	if !ok {
+		t.Fatal("missing TEMP entry at temp0Start")
+	}
+	if len(params0) != 1 || params0[0].Index != 1 || params0[0].Name != "ParamA" {
+		t.Fatalf("TEMP 0 params = %+v, want [{1 ParamA}]", params0)
+	}
+
+	// Verify TEMP 1
+	params1, ok := result[uint32(temp1Start)]
+	if !ok {
+		t.Fatal("missing TEMP entry at temp1Start")
+	}
+	if len(params1) != 2 {
+		t.Fatalf("TEMP 1: got %d params, want 2", len(params1))
+	}
+	if params1[0].Index != 1 || params1[0].Name != "ParamB" {
+		t.Errorf("params1[0] = %+v, want {1 ParamB}", params1[0])
+	}
+	if params1[1].Index != 2 || params1[1].Name != "ParamC" {
+		t.Errorf("params1[1] = %+v, want {2 ParamC}", params1[1])
+	}
+}
+
+func TestParseTTBLBlock_nameFilter(t *testing.T) {
+	// "Invalid@Name" should be filtered out; "ValidName" kept
+	data := buildRawTTBLBlock(0, "Invalid@Name", "ValidName")
+
+	result := ParseTTBLBlock(data, 0)
+	if len(result) != 1 {
+		t.Fatalf("got %d templates, want 1", len(result))
+	}
+
+	params, ok := result[12]
+	if !ok {
+		t.Fatal("missing TEMP entry at offset 12")
+	}
+	if len(params) != 1 {
+		t.Fatalf("got %d params, want 1 (after filter)", len(params))
+	}
+	if params[0].Index != 2 || params[0].Name != "ValidName" {
+		t.Errorf("params[0] = %+v, want {Index:2 Name:ValidName}", params[0])
+	}
+}
+
+// ========== ProviderData + ParseProviderData tests ==========
+
+func TestParseProviderData_full(t *testing.T) {
+	data := buildCRIMTestBlob()
+	guid := "{F1EF270A-0D32-4352-BA52-DBAB41E1D859}"
+
+	pd := ParseProviderData(data, guid)
+	if pd == nil {
+		t.Fatal("ParseProviderData returned nil")
+	}
+
+	// Verify Events (1 event: 4624)
+	if len(pd.Events) != 1 {
+		t.Fatalf("got %d events, want 1", len(pd.Events))
+	}
+	if pd.Events[0].EventID != 4624 {
+		t.Errorf("EventID = %d, want 4624", pd.Events[0].EventID)
+	}
+	if pd.Events[0].Keywords != 0x8020000000000000 {
+		t.Errorf("Keywords = 0x%X, want 0x8020000000000000", pd.Events[0].Keywords)
+	}
+
+	// Verify Tasks (1 task: 12544 → "Logon")
+	if len(pd.Tasks) != 1 {
+		t.Fatalf("got %d tasks, want 1", len(pd.Tasks))
+	}
+	if pd.Tasks[12544] != "Logon" {
+		t.Errorf("Tasks[12544] = %q, want %q", pd.Tasks[12544], "Logon")
+	}
+	if len(pd.TasksByOffset) != 1 {
+		t.Fatal("TasksByOffset should have 1 entry")
+	}
+
+	// Verify TemplateParams (1 TEMP entry)
+	if len(pd.TemplateParams) != 1 {
+		t.Fatalf("got %d template entries, want 1", len(pd.TemplateParams))
+	}
+	for _, params := range pd.TemplateParams {
+		if len(params) != 2 {
+			t.Fatalf("got %d params per TEMP, want 2", len(params))
+		}
+		if params[0].Index != 1 || params[0].Name != "SubjectUserSid" {
+			t.Errorf("params[0] = %+v", params[0])
+		}
+		if params[1].Index != 2 || params[1].Name != "SubjectUserName" {
+			t.Errorf("params[1] = %+v", params[1])
+		}
+	}
+}
+
+func TestParseProviderData_invalidGUID(t *testing.T) {
+	data := buildCRIMTestBlob()
+	pd := ParseProviderData(data, "{00000000-0000-0000-0000-000000000000}")
+	if pd != nil {
+		t.Fatal("expected nil for non-matching GUID")
+	}
+}
+
+func TestParseProviderData_shortData(t *testing.T) {
+	pd := ParseProviderData([]byte("CRIM"), "{F1EF270A-0D32-4352-BA52-DBAB41E1D859}")
+	if pd != nil {
+		t.Fatal("expected nil for short data")
+	}
+}
+
+func TestParseProviderData_wrongSig(t *testing.T) {
+	data := make([]byte, 24)
+	copy(data, "XGIM")
+	pd := ParseProviderData(data, "{F1EF270A-0D32-4352-BA52-DBAB41E1D859}")
+	if pd != nil {
+		t.Fatal("expected nil for wrong signature")
+	}
+}
+
+// ========== Test helper: buildRawTTBLBlock ==========
+
+// buildRawTTBLBlock constructs a TTBL block with 1 TEMP entry
+// containing the given parameter names.
+// baseOff is the absolute offset where this block sits in the full CRIM blob.
+func buildRawTTBLBlock(baseOff int, names ...string) []byte {
+	var data []byte
+	data = append(data, []byte("TTBL")...)
+	data = append(data, le32(0)...) // size placeholder
+	data = append(data, le32(1)...) // temp_count = 1
+
+	// TEMP entry at offset 12
+	data = append(data, []byte("TEMP")...)
+	data = append(data, le32(0)...) // temp_size placeholder
+	data = append(data, le32(uint32(len(names)))...) // item_desc_count
+	data = append(data, le32(uint32(len(names)))...) // item_name_count
+	data = append(data, le32(0)...) // items_offset placeholder
+	data = append(data, make([]byte, 20)...) // padding
+
+	itemsOffset := len(data)
+	copy(data[28:32], le32(uint32(baseOff+itemsOffset)))
+
+	// Pre-encode names (need sizes for offset computation)
+	encs := make([][]byte, len(names))
+	for i, n := range names {
+		encs[i] = encodeCRIMString(n)
+	}
+
+	// Compute name offsets (descriptors then strings)
+	namesStart := itemsOffset + len(names)*20
+	nameOffs := make([]int, len(names))
+	cur := namesStart
+	for i, enc := range encs {
+		nameOffs[i] = cur
+		cur += len(enc)
+	}
+
+	// Write item descriptors (20 bytes each, name_offset at bytes 16-19)
+	for i := range names {
+		data = append(data, make([]byte, 16)...)
+		data = append(data, le32(uint32(baseOff+nameOffs[i]))...)
+	}
+
+	// Write CRIM strings
+	for _, enc := range encs {
+		data = append(data, enc...)
+	}
+
+	// Update sizes
+	tempSize := uint32(len(data) - 12) // TEMP starts at offset 12
+	copy(data[16:20], le32(tempSize))
+	copy(data[4:8], le32(uint32(len(data)))) // TTBL size
+
+	return data
+}
+
+// ========== Test helper: buildCRIMTestBlob ==========
+
+// buildCRIMTestBlob constructs a synthetic CRIM blob containing
+// TASK, EVNT, and TTBL blocks for testing ParseProviderData.
+func buildCRIMTestBlob() []byte {
+	// Get block sizes by building with baseOff=0 first
+	taskSize := uint32(len(buildRawTASKBlock("Logon", 12544, 0)))
+	evntSize := uint32(len(buildRawEVNTBlock()))
+
+	// Compute layout offsets
+	const headerArea = 16 + 20 + 20 + 24 // CRIM + provider desc + WEVT + 3 elem descs
+	taskOff := headerArea
+	evntOff := taskOff + int(taskSize)
+	ttblOff := evntOff + int(evntSize)
+	wevtOff := 16 + 20 // WEVT right after provider descriptor
+
+	// Build final blocks with correct absolute offsets
+	taskData := buildRawTASKBlock("Logon", 12544, taskOff)
+	evntData := buildRawEVNTBlock()
+	ttblData := buildRawTTBLBlock(ttblOff, "SubjectUserSid", "SubjectUserName")
+
+	var data []byte
+
+	// ---- CRIM header ----
+	data = append(data, []byte("CRIM")...)
+	totalSizeOff := len(data)
+	data = append(data, le32(0)...) // size placeholder
+	data = append(data, le16(1)...) // major version
+	data = append(data, le16(0)...) // minor version
+	data = append(data, le32(1)...) // provider_count = 1
+
+	// ---- Provider descriptor (20 bytes) ----
+	// GUID: {F1EF270A-0D32-4352-BA52-DBAB41E1D859}
+	guidBytes := []byte{
+		0x0A, 0x27, 0xEF, 0xF1, // d1 LE
+		0x32, 0x0D,             // d2 LE
+		0x52, 0x43,             // d3 LE
+		0xBA, 0x52, 0xDB, 0xAB, 0x41, 0xE1, 0xD8, 0x59,
+	}
+	data = append(data, guidBytes...)
+	data = append(data, le32(uint32(wevtOff))...) // WEVT offset
+
+	// ---- WEVT block header (20 bytes) ----
+	data = append(data, []byte("WEVT")...)
+	wevtSizeOff := len(data)
+	data = append(data, le32(0)...) // wevt_size placeholder
+	data = append(data, le32(0)...) // unknown
+	data = append(data, le32(3)...) // desc_count = 3 (TASK, EVNT, TTBL)
+	data = append(data, le32(0)...) // unknown
+
+	// ---- Element descriptors (3 * 8 = 24 bytes) ----
+	data = append(data, le32(uint32(taskOff))...)
+	data = append(data, le32(uint32(len(taskData)))...)
+	data = append(data, le32(uint32(evntOff))...)
+	data = append(data, le32(uint32(len(evntData)))...)
+	data = append(data, le32(uint32(ttblOff))...)
+	data = append(data, le32(uint32(len(ttblData)))...)
+
+	// Update WEVT size (header + element descriptors only)
+	copy(data[wevtSizeOff:wevtSizeOff+4], le32(uint32(len(data)-wevtSizeOff+4)))
+
+	// ---- Block data ----
+	data = append(data, taskData...)
+	data = append(data, evntData...)
+	data = append(data, ttblData...)
+
+	// Update CRIM total size
+	copy(data[totalSizeOff:totalSizeOff+4], le32(uint32(len(data))))
+
+	return data
+}
+
+// buildRawTASKBlock constructs a single TASK block with one task entry.
+// baseOff is the absolute offset where this block sits in the full CRIM blob.
+func buildRawTASKBlock(name string, id uint32, baseOff int) []byte {
+	var data []byte
+	data = append(data, []byte("TASK")...)
+	data = append(data, le32(0)...) // size placeholder
+	data = append(data, le32(1)...) // count = 1
+
+	// Record: id(4) + msg_id(4) + mui_guid(16) + name_offset(4) = 28 bytes
+	data = append(data, le32(id)...)
+	data = append(data, le32(0)...) // msg_id = 0
+	data = append(data, make([]byte, 16)...) // mui_guid zeros
+
+	// name_offset placeholder
+	nameOffField := len(data)
+	data = append(data, le32(0)...) // placeholder
+
+	// CRIM-encoded name string
+	nameEnc := encodeCRIMString(name)
+	nameOff := len(data) // relative offset within task data
+	data = append(data, nameEnc...)
+
+	// name_offset must be ABSOLUTE in the full CRIM blob
+	copy(data[nameOffField:nameOffField+4], le32(uint32(baseOff+nameOff)))
+	// Update TASK size
+	copy(data[4:8], le32(uint32(len(data))))
+
+	return data
+}
+
+// buildRawEVNTBlock constructs a single EVNT block with one event (ID 4624).
+func buildRawEVNTBlock() []byte {
+	var data []byte
+	data = append(data, []byte("EVNT")...)
+	data = append(data, le32(0)...) // size placeholder
+	data = append(data, le32(1)...) // count = 1
+	data = append(data, le32(0)...) // unknown
+
+	// Event record (48 bytes): event_id=4624, level=0, channel=1, task=12544
+	data = append(data, le16(4624)...)
+	data = append(data, 0, 1, 0, 0)                // version, channel(1=Security), level, opcode
+	data = append(data, le16(12544)...)              // task
+	data = append(data, le64(0x8020000000000000)...) // keywords
+	data = append(data, le32(0x12345678)...)         // message_identifier
+	data = append(data, le32(0)...)                  // template_offset
+	data = append(data, le32(0)...)                  // opcode_offset
+	data = append(data, le32(0)...)                  // level_offset
+	data = append(data, le32(0)...)                  // task_offset
+	data = append(data, le32(0)...)                  // unknown_count
+	data = append(data, le32(0)...)                  // unknown_offset
+	data = append(data, le32(0)...)                  // flags
+
+	// Update EVNT size
+	copy(data[4:8], le32(uint32(len(data))))
+
+	return data
+}
+
 
 

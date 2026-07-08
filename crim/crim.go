@@ -311,6 +311,211 @@ func ParseVMAPBlock(data []byte, pos int) (string, map[uint32]string) {
 }
 
 // ParseBMAPBlock parses a BMAP block, returns (map_name, bit_position→display_name).
+// TTBLParam is one parameter from a TEMP descriptor.
+//
+// Index is 1-based (corresponds to %1, %2, ... in the message template).
+// Name is the parameter name from the CRIM string table.
+type TTBLParam struct {
+	Index int
+	Name  string
+}
+
+// ParseTTBLBlock parses a TTBL (template table) block from CRIM data.
+//
+// Returns a map of TEMP-entry-offset -> list of parameter descriptors,
+// or nil if the block is invalid/empty.
+func ParseTTBLBlock(data []byte, pos int) map[uint32][]TTBLParam {
+	if pos+12 > len(data) || string(data[pos:pos+4]) != "TTBL" {
+		return nil
+	}
+	tempCount := binary.LittleEndian.Uint32(data[pos+8 : pos+12])
+	if tempCount == 0 || tempCount > 4096 {
+		return nil
+	}
+
+	templates := make(map[uint32][]TTBLParam)
+	cur := pos + 12
+
+	for i := 0; i < int(tempCount); i++ {
+		if cur+40 > len(data) || string(data[cur:cur+4]) != "TEMP" {
+			break
+		}
+		tempSize := int(binary.LittleEndian.Uint32(data[cur+4 : cur+8]))
+		itemDescCount := int(binary.LittleEndian.Uint32(data[cur+8 : cur+12]))
+		itemsOffset := int(binary.LittleEndian.Uint32(data[cur+16 : cur+20]))
+
+		// Skip TEMP entries with no descriptors or too many
+		if itemDescCount == 0 || itemDescCount > 256 {
+			if tempSize > 0 {
+				cur += tempSize
+			} else {
+				cur += 40
+			}
+			continue
+		}
+
+		// Validate item descriptor bounds
+		descEnd := itemsOffset + itemDescCount*20
+		if itemsOffset+20 > len(data) || descEnd > len(data) {
+			if tempSize > 0 {
+				cur += tempSize
+			} else {
+				cur += 40
+			}
+			continue
+		}
+
+		// Parse item descriptors (20 bytes each, name offset at bytes 16-19)
+		params := make([]TTBLParam, 0, itemDescCount)
+		for idx := 0; idx < itemDescCount; idx++ {
+			dOff := itemsOffset + idx*20
+			nameOff := int(binary.LittleEndian.Uint32(data[dOff+16 : dOff+20]))
+			if nameOff > 0 && nameOff < len(data) {
+				if name := readCRIMString(data, nameOff); name != "" {
+					params = append(params, TTBLParam{Index: idx + 1, Name: name})
+				}
+			}
+		}
+
+		// Filter names: must be non-empty and contain only valid chars
+		validParams := make([]TTBLParam, 0, len(params))
+		for _, p := range params {
+			if p.Name != "" && isAlphaNumDashSpace(p.Name) {
+				validParams = append(validParams, p)
+			}
+		}
+		if len(validParams) > 0 {
+			templates[uint32(cur)] = validParams
+		}
+
+		if tempSize > 0 {
+			cur += tempSize
+		} else {
+			cur += 40
+		}
+	}
+
+	return templates
+}
+
+// isAlphaNumDashSpace checks if a string contains only alphanumeric
+// characters, underscores, hyphens, or spaces (matching Rust's filter).
+func isAlphaNumDashSpace(s string) bool {
+	for _, c := range s {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' || c == ' ') {
+			return false
+		}
+	}
+	return true
+}
+
+// ProviderData holds all extracted data for one provider from a CRIM blob.
+//
+// Mirrors the Rust CrimProviderData struct exactly, including value_maps
+// and bit_maps which are populated from VMAP and BMAP blocks.
+type ProviderData struct {
+	Events           []EventEntry
+	Tasks            map[uint32]string
+	TasksByOffset    map[uint32]string
+	Opcodes          map[uint32]string
+	OpcodesByOffset  map[uint32]string
+	Levels           map[uint32]string
+	LevelsByOffset   map[uint32]string
+	KeywordsMap      map[uint64]string
+	KeywordsByOffset map[uint32]string
+	TemplateParams   map[uint32][]TTBLParam
+	ValueMaps        map[string]map[uint32]string
+	BitMaps          map[string]map[uint64]string
+}
+
+// ParseProviderData parses all provider data from a CRIM blob for a
+// specific GUID.
+//
+// Returns nil if the GUID is not found or data is invalid.
+func ParseProviderData(data []byte, guid string) *ProviderData {
+	if len(data) < 16 || string(data[:4]) != "CRIM" {
+		return nil
+	}
+
+	target := NormalizeGUID(guid)
+	providerCount := int(binary.LittleEndian.Uint32(data[12:16]))
+	maxProviders := (len(data) - 16) / 20
+
+	for i := 0; i < providerCount && i < maxProviders; i++ {
+		descOff := 16 + i*20
+		if descOff+20 > len(data) {
+			break
+		}
+
+		// Extract GUID from descriptor and compare
+		var guidBytes [16]byte
+		copy(guidBytes[:], data[descOff:descOff+16])
+		guidStr := GUIDBytesToString(guidBytes)
+		if guidStr != target {
+			continue
+		}
+
+		// Found matching provider — navigate its WEVT block
+		provOff := int(binary.LittleEndian.Uint32(data[descOff+16 : descOff+20]))
+		if provOff+20 > len(data) || string(data[provOff:provOff+4]) != "WEVT" {
+			return nil
+		}
+
+		descCount := int(binary.LittleEndian.Uint32(data[provOff+12 : provOff+16]))
+
+		result := &ProviderData{}
+
+		// Iterate element descriptors and dispatch by block signature
+		for j := 0; j < descCount; j++ {
+			eo := provOff + 20 + j*8
+			if eo+8 > len(data) {
+				break
+			}
+			elemOff := int(binary.LittleEndian.Uint32(data[eo : eo+4]))
+			if elemOff+4 > len(data) {
+				continue
+			}
+			sig := string(data[elemOff : elemOff+4])
+
+			switch sig {
+			case "EVNT":
+				result.Events = ParseEVNTBlock(data, elemOff)
+			case "TASK":
+				result.Tasks, result.TasksByOffset = ParseTASKBlock(data, elemOff)
+			case "OPCO":
+				result.Opcodes, result.OpcodesByOffset = ParseOPCOBlock(data, elemOff)
+			case "LEVL":
+				result.Levels, result.LevelsByOffset = ParseLEVLBlock(data, elemOff)
+			case "KEYW":
+				result.KeywordsMap, result.KeywordsByOffset = ParseKEYWBlock(data, elemOff)
+			case "TTBL":
+				result.TemplateParams = ParseTTBLBlock(data, elemOff)
+			case "VMAP":
+				name, entries := ParseVMAPBlock(data, elemOff)
+				if name != "" && len(entries) > 0 {
+					if result.ValueMaps == nil {
+						result.ValueMaps = make(map[string]map[uint32]string)
+					}
+					result.ValueMaps[name] = entries
+				}
+			case "BMAP":
+				name, entries := ParseBMAPBlock(data, elemOff)
+				if name != "" && len(entries) > 0 {
+					if result.BitMaps == nil {
+						result.BitMaps = make(map[string]map[uint64]string)
+					}
+					result.BitMaps[name] = entries
+				}
+			}
+		}
+
+		return result
+	}
+
+	return nil
+}
+
 func ParseBMAPBlock(data []byte, pos int) (string, map[uint64]string) {
 	if pos+20 > len(data) || string(data[pos:pos+4]) != "BMAP" {
 		return "", nil
