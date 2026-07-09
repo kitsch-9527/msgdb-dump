@@ -154,6 +154,10 @@ func scanWINEVTPublishers() ([]ProviderInfo, error) {
 			name = readRegString(pk, "ProviderName")
 		}
 		if name == "" {
+			// Try the default (unnamed) value of the key.
+			name = readRegString(pk, "")
+		}
+		if name == "" {
 			name = guid
 		}
 

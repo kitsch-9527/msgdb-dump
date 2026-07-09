@@ -92,6 +92,13 @@ func CreateSystemDB(dbPath string, dllGroups []DllGroup, osInfo OsInfo, langCode
 		return fmt.Errorf("failed to ANALYZE: %w", err)
 	}
 
+	// Fix orphaned messages: copy messages from DLLs that have no
+	// provider pointing to them into the provider's primary DLL entry.
+	// This handles EventMessageFile with multiple DLLs.
+	if err := fixOrphanedMessages(db, dllGroups); err != nil {
+		return fmt.Errorf("fix orphaned messages: %w", err)
+	}
+
 	return nil
 }
 

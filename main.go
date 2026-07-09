@@ -17,6 +17,8 @@ func main() {
 	splitDLLs := flag.Bool("split-dlls", false, "write per-DLL databases in dlldb/ subdirectory")
 	withWELM := flag.String("with-welm", "", "path to WELM seed database for import")
 	update := flag.Bool("update", false, "update existing database (re-run extraction)")
+	importDLL := flag.String("import-dll", "", "directory containing DLLs from remote machines to import")
+	aliases := flag.String("alias", "", "comma-separated provider aliases (e.g. MySQL=mysqld,MSSQLSERVER=sqlservr)")
 	flag.Parse()
 
 	if *outDir == "" {
@@ -31,6 +33,8 @@ func main() {
 		SplitDLLs: *splitDLLs,
 		WithWELM:  *withWELM,
 		Update:    *update,
+		ImportDLL: *importDLL,
+		Aliases:   *aliases,
 	}
 
 	if err := dump.RunDump(args); err != nil {

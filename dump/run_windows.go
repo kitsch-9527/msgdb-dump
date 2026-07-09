@@ -221,6 +221,24 @@ func RunDump(args *DumpArgs) error {
 	fmt.Printf("[info] extracted %d total messages across %d language(s): %v\n",
 		totalMsgs, len(langList), langList)
 
+	// 9.5 Inject well-known classic messages not covered by DLL extraction
+	dllGroups = injectWellKnownMessages(dllGroups, langCodes)
+
+	// 9.55 Merge providers that share the same name across multiple DLLs
+	dllGroups = mergeDuplicateProviders(dllGroups)
+
+	// 9.6 Import DLLs from remote machines
+	if args.ImportDLL != "" {
+		imports := importDLLDir(args.ImportDLL)
+		if len(imports) > 0 {
+			// Parse alias mappings
+			aliasMap := parseAliasFlag(args.Aliases)
+			// Merge into dllGroups
+			dllGroups = mergeImportResults(dllGroups, imports, aliasMap)
+			fmt.Printf("[info] imported %d DLL(s) from %s\n", len(imports), args.ImportDLL)
+		}
+	}
+
 	// 10. Get OS info and create system DB
 	osInfo := GetOSInfo()
 	fmt.Printf("[info] OS: %s %s (build %s)\n",
@@ -362,6 +380,7 @@ func importWELMSeed(db *sql.DB, welmPath string) (uint64, error) {
 		return 0, fmt.Errorf("begin welm txn: %w", err)
 	}
 
+	// Step 1: Insert dll_entries (IGNORE keeps existing dll_id on path match)
 	if _, err := db.Exec(`INSERT OR IGNORE INTO dll_entries
 		(dll_name, dll_path, pe_version)
 		SELECT dll_name, dll_path, pe_version FROM seed.dll_entries`); err != nil {
@@ -369,17 +388,28 @@ func importWELMSeed(db *sql.DB, welmPath string) (uint64, error) {
 		return 0, fmt.Errorf("import dll_entries: %w", err)
 	}
 
+	// Step 2: Insert providers, resolving dll_id to match existing entries
 	if _, err := db.Exec(`INSERT OR IGNORE INTO providers
 		(provider_name, guid, channel, dll_id)
-		SELECT provider_name, guid, channel, dll_id FROM seed.providers`); err != nil {
+		SELECT s.provider_name, s.guid, s.channel,
+			COALESCE(e.dll_id, s.dll_id)
+		FROM seed.providers s
+		LEFT JOIN dll_entries e ON e.dll_path = (
+			SELECT dll_path FROM seed.dll_entries WHERE dll_id = s.dll_id
+		)`); err != nil {
 		db.Exec("ROLLBACK")
 		return 0, fmt.Errorf("import providers: %w", err)
 	}
 
+	// Step 3: Insert messages, resolving dll_id the same way
 	if _, err := db.Exec(`INSERT OR IGNORE INTO dll_messages
 		(dll_id, lang, event_id, message, level, task, opcode, keywords, parameters, level_name, keywords_name)
-		SELECT dll_id, lang, event_id, message, level, task, opcode, keywords, parameters, level_name, keywords_name
-		FROM seed.dll_messages`); err != nil {
+		SELECT COALESCE(e.dll_id, s.dll_id), s.lang, s.event_id, s.message,
+			s.level, s.task, s.opcode, s.keywords, s.parameters, s.level_name, s.keywords_name
+		FROM seed.dll_messages s
+		LEFT JOIN dll_entries e ON e.dll_path = (
+			SELECT dll_path FROM seed.dll_entries WHERE dll_id = s.dll_id
+		)`); err != nil {
 		db.Exec("ROLLBACK")
 		return 0, fmt.Errorf("import dll_messages: %w", err)
 	}

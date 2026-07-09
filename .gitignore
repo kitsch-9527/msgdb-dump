@@ -8,3 +8,7 @@ Thumbs.db
 
 # Jujutsu VCS internal data
 .jj/
+
+# Generated databases
+*.db
+

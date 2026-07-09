@@ -13,6 +13,8 @@ type DumpArgs struct {
 	SplitDLLs bool
 	WithWELM  string
 	Update    bool
+	ImportDLL string
+	Aliases   string
 }
 
 // SystemDBFilename generates the system DB filename from OS info.

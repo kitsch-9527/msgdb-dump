@@ -1,7 +1,19 @@
 package schema
 
+// ProviderAliasesDDL defines the provider_aliases table.
+// This table maps provider names (as seen in EVTX events) to dll_ids,
+// enabling message resolution for providers whose messages are stored
+// under a different provider name (typically derived from DLL filename).
+const SchemaV4AliasesDDL = `
+CREATE TABLE IF NOT EXISTS provider_aliases (
+    provider_name TEXT NOT NULL,
+    dll_id        INTEGER NOT NULL REFERENCES dll_entries(dll_id),
+    PRIMARY KEY (provider_name, dll_id)
+);
+`
+
 // SchemaV4DDL is the complete v4 schema DDL for the system messages database.
-// Six tables: dll_entries, providers, dll_messages, metadata, parameter_refs, value_maps.
+// Seven tables: dll_entries, providers, dll_messages, metadata, parameter_refs, value_maps, provider_aliases.
 const SchemaV4DDL = `
 CREATE TABLE IF NOT EXISTS dll_entries (
     dll_id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -30,6 +42,12 @@ CREATE TABLE IF NOT EXISTS dll_messages (
     level_name    TEXT,
     keywords_name TEXT,
     PRIMARY KEY (dll_id, lang, event_id)
+);
+
+CREATE TABLE IF NOT EXISTS provider_aliases (
+    provider_name TEXT NOT NULL,
+    dll_id        INTEGER NOT NULL REFERENCES dll_entries(dll_id),
+    PRIMARY KEY (provider_name, dll_id)
 );
 
 CREATE TABLE IF NOT EXISTS metadata (

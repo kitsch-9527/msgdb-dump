@@ -85,6 +85,7 @@ func TestCreateSystemDB_Schema(t *testing.T) {
 		"dll_messages",
 		"metadata",
 		"parameter_refs",
+		"provider_aliases",
 		"providers",
 		"value_maps",
 	}

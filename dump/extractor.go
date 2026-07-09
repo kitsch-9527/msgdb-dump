@@ -62,6 +62,14 @@ func ExtractSingleDLL(dllPath string, providers []ProviderInfo, langLCIDs, langC
 	if len(combined.Messages) > 0 {
 		// Build PeMessage objects from flat message map
 		primaryMsgs := buildPeMessages(combined.Messages, nil, nil)
+
+		// Apply CRIM message_id -> event_id mapping
+		// resource IDs to manifest-defined event IDs.
+		msgIDMap := buildMessageIDMap(combined.CrimBlobs, providers)
+		if len(msgIDMap) > 0 {
+			primaryMsgs = applyCRIMMessageMapping(primaryMsgs, msgIDMap)
+		}
+
 		result.MessagesByLang["en-US"] = primaryMsgs
 
 		// Try MUI companions for additional languages
@@ -76,6 +84,9 @@ func ExtractSingleDLL(dllPath string, providers []ProviderInfo, langLCIDs, langC
 			if muiCombined, err := pe.ExtractAllFromPE(*muiPath); err == nil {
 				if len(muiCombined.Messages) > 0 {
 					muiMsgs := buildPeMessages(muiCombined.Messages, nil, nil)
+					if len(msgIDMap) > 0 {
+						muiMsgs = applyCRIMMessageMapping(muiMsgs, msgIDMap)
+					}
 					result.MessagesByLang[code] = muiMsgs
 				}
 			}
@@ -106,6 +117,45 @@ func ExtractSingleDLL(dllPath string, providers []ProviderInfo, langLCIDs, langC
 		}
 	}
 
+
+	// 5. MUI-only fallback: LN DLL has no messages at all
+	// Try extracting from MUI companion directly (e.g. IoLogMsg.dll, esent.dll).
+	if len(result.MessagesByLang) == 0 && len(combined.CrimBlobs) == 0 {
+		// Try each requested language
+		for _, code := range langCodes {
+			if code == "en-US" {
+				continue
+			}
+			muiPath := FindMUICompanion(dllPath, code)
+			if muiPath == nil {
+				continue
+			}
+			if muiCombined, err := pe.ExtractAllFromPE(*muiPath); err == nil {
+				if len(muiCombined.Messages) > 0 {
+					muiMsgs := buildPeMessages(muiCombined.Messages, nil, nil)
+					msgIDMap := buildMessageIDMap(combined.CrimBlobs, providers)
+					if len(msgIDMap) > 0 {
+						muiMsgs = applyCRIMMessageMapping(muiMsgs, msgIDMap)
+					}
+					result.MessagesByLang[code] = muiMsgs
+				}
+			}
+		}
+		// Also try en-US MUI companion
+		muiPath := FindMUICompanion(dllPath, "en-US")
+		if muiPath != nil {
+			if muiCombined, err := pe.ExtractAllFromPE(*muiPath); err == nil {
+				if len(muiCombined.Messages) > 0 {
+					muiMsgs := buildPeMessages(muiCombined.Messages, nil, nil)
+					msgIDMap := buildMessageIDMap(combined.CrimBlobs, providers)
+					if len(msgIDMap) > 0 {
+						muiMsgs = applyCRIMMessageMapping(muiMsgs, msgIDMap)
+					}
+					result.MessagesByLang["en-US"] = muiMsgs
+				}
+			}
+		}
+	}
 	return result
 }
 
@@ -175,6 +225,81 @@ func buildPeMessages(msgs map[uint32]string, wevtParams map[string]map[string]st
 		pm = append(pm, p)
 	}
 	return pm
+}
+
+// ---------------------------------------------------------------------------
+// buildMessageIDMap — build message_id → EventEntry mapping from CRIM blobs
+// ---------------------------------------------------------------------------
+
+// buildMessageIDMap parses CRIM blobs for the given providers and builds a
+// map of message_identifier → EventEntry. This enables remapping messages
+// from RT_MESSAGETABLE resource IDs to manifest-defined event IDs.
+//
+// Some providers (e.g. Microsoft-Windows-Servicing) store messages in their
+// DLL's RT_MESSAGETABLE under resource IDs while the CRIM manifest defines
+// event IDs that reference those resource IDs via EventEntry.MessageID.
+func buildMessageIDMap(crimBlobs [][]byte, providers []ProviderInfo) map[uint32]crim.EventEntry {
+	if len(crimBlobs) == 0 || len(providers) == 0 {
+		return nil
+	}
+	msgIDMap := make(map[uint32]crim.EventEntry)
+	for _, p := range providers {
+		if p.GUID == nil {
+			continue
+		}
+		for _, blob := range crimBlobs {
+			pd := crim.ParseProviderData(blob, *p.GUID)
+			if pd == nil || len(pd.Events) == 0 {
+				continue
+			}
+			for _, ev := range pd.Events {
+				if ev.MessageID == 0xFFFFFFFF || ev.MessageID == 0 {
+					continue
+				}
+				if _, exists := msgIDMap[ev.MessageID]; !exists {
+					msgIDMap[ev.MessageID] = ev
+				}
+			}
+		}
+	}
+	if len(msgIDMap) == 0 {
+		return nil
+	}
+	return msgIDMap
+}
+
+// applyCRIMMessageMapping remaps PeMessage event IDs from resource IDs to
+// manifest-defined event IDs using a message_id → EventEntry map.
+//
+// The returned slice is a new allocation; the input is not modified.
+func applyCRIMMessageMapping(msgs []PeMessage, msgIDMap map[uint32]crim.EventEntry) []PeMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+	result := make([]PeMessage, 0, len(msgs))
+	seenEIDs := make(map[uint16]bool)
+	for _, m := range msgs {
+		ev, ok := msgIDMap[m.EventID]
+		if !ok {
+			result = append(result, m)
+			continue
+		}
+		if seenEIDs[ev.EventID] {
+			continue
+		}
+		seenEIDs[ev.EventID] = true
+		p := PeMessage{
+			EventID:      uint32(ev.EventID),
+			Message:      m.Message,
+			ProviderName: m.ProviderName,
+		}
+		if ev.Level != 0 {
+			lvl := ev.Level
+			p.Level = &lvl
+		}
+		result = append(result, p)
+	}
+	return result
 }
 
 // ---------------------------------------------------------------------------
