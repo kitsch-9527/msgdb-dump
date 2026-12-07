@@ -2,6 +2,16 @@
 
 Windows 事件日志中的记录通常只保存事件 ID 和参数。要在另一台机器上显示完整消息，还需要来源系统安装的模板和语言资源。msgdb-dump 是负责采集这些资源的 Go 工具：它读取提供程序注册信息和 PE 文件，将消息变体、参数映射及本地化文本写入一个 SQLite 文件，供离线分析时复用。[配套解析器 evtx-tools](https://github.com/kitsch-9527/evtx-tools)
 
+## Windows XP 支持
+
+Windows XP（32 位）使用专用版本 `msgdb-dump-xp.exe`。将可执行文件复制到采集机后，在命令提示符中运行，无需安装 Go：
+
+```cmd
+msgdb-dump-xp.exe --out-dir messages --lang 1033,2052
+```
+
+下文的标准 Go 构建用于现代 Windows。XP 版需要兼容 NT 5.1 的 Go 运行时和依赖；仅设置 `GOARCH=386` 无法保证兼容。Windows XP 工作流从当前源码使用固定版本的 [goxp 工具链](https://github.com/9072997/goxp/blob/d4d73080f2beb5f3a8b96673771a2fab3a8dda40/README-XP.md) 构建专用版。CI 检查生成文件的 i386、PE32 和子系统版本 5.1，并在托管 Windows 上运行 `-h`。可从对应 Actions 运行下载 `msgdb-dump-xp` 构建产物。实际采集仍需在 XP 上验证。[参考项目的 XP 构建说明](https://github.com/kitsch-9527/winir-toolbox/blob/main/docs/xp-build.md)
+
 ## 从一个消息 ID 看实现
 
 假设同一个 DLL 在英语和中文资源中都定义了消息 42。只按消息 ID 存储会丢失其中一种语言。项目在两个阶段保留这个区别：

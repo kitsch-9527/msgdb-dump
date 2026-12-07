@@ -1,0 +1,43 @@
+name: Windows XP
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - uses: actions/checkout@v4
+        with:
+          repository: 9072997/goxp
+          ref: d4d73080f2beb5f3a8b96673771a2fab3a8dda40
+          path: .goxp
+          persist-credentials: false
+      - name: Build pinned XP toolchain
+        working-directory: .goxp/src
+        run: GOROOT_BOOTSTRAP="$(go env GOROOT)" ./make.bash
+      - name: Build Windows XP executable
+        env:
+          GOOS: windows
+          GOARCH: '386'
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: .goxp/bin/go build -mod=readonly -trimpath -o msgdb-dump-xp.exe .
+      - run: python ci/check-xp-pe.py msgdb-dump-xp.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msgdb-dump-xp
+          path: msgdb-dump-xp.exe
+          if-no-files-found: error
+  smoke:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: msgdb-dump-xp
+      - run: .\msgdb-dump-xp.exe -h
