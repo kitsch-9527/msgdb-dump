@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -243,15 +245,7 @@ func insertProvidersBatch(db *sql.DB, dllID int64, providers []ProviderInfo) err
 
 // escapeSQL doubles single quotes for safe SQL string embedding.
 func escapeSQL(s string) string {
-	escaped := make([]byte, 0, len(s)*2)
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\'' {
-			escaped = append(escaped, '\'', '\'')
-		} else {
-			escaped = append(escaped, s[i])
-		}
-	}
-	return string(escaped)
+	return strings.ReplaceAll(s, "'", "''")
 }
 
 // optStrSQL formats an optional string for SQL: wraps in quotes if present, NULL otherwise.
@@ -273,14 +267,7 @@ func optStrPtr(s *string, isNil bool) string {
 
 // joinLangCodes joins language codes into a comma-separated string.
 func joinLangCodes(codes []string) string {
-	result := ""
-	for i, c := range codes {
-		if i > 0 {
-			result += ","
-		}
-		result += c
-	}
-	return result
+	return strings.Join(codes, ",")
 }
 
 func insertSystemMetadata(db *sql.DB, osInfo OsInfo, langCodes []string) error {
@@ -290,7 +277,7 @@ func insertSystemMetadata(db *sql.DB, osInfo OsInfo, langCodes []string) error {
 		"build_number":    osInfo.BuildNumber,
 		"schema_version":  schema.Version,
 		"langs":           joinLangCodes(langCodes),
-		"created_at":      "2026-09-02T00:00:00Z",
+		"created_at":      time.Now().UTC().Format(time.RFC3339),
 	}
 	for k, v := range rows {
 		if _, err := db.Exec("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)", k, v); err != nil {

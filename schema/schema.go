@@ -1,3 +1,4 @@
+// Package schema defines the SQLite schema shared by msgdb-dump and evtx-tools.
 package schema
 
 // Version is the schema_version stored in every new message database.

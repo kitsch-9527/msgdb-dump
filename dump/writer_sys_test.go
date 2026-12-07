@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -566,5 +567,24 @@ func TestSQLInjectionPrevention(t *testing.T) {
 	}
 	if !strings.Contains(provName, "Injected") {
 		t.Errorf("provider_name = %s, should contain 'Injected'", provName)
+	}
+}
+
+// TestCreationTime checks the metadata exposed by evtx-tools info.
+func TestCreationTime(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "messages.db")
+	before := time.Now().UTC().Truncate(time.Second)
+	if err := CreateSystemDB(path, nil, testOsInfo(), nil); err != nil {
+		t.Fatal(err)
+	}
+	db := openTestDB(t, path)
+	defer db.Close()
+	var value string
+	if err := db.QueryRow("SELECT value FROM metadata WHERE key='created_at'").Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	created, err := time.Parse(time.RFC3339, value)
+	if err != nil || created.Before(before) || created.After(time.Now()) {
+		t.Fatalf("unexpected creation time %q: %v", value, err)
 	}
 }

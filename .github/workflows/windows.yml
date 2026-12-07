@@ -1,0 +1,16 @@
+name: Windows CLI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - run: go build -mod=readonly -o msgdb-dump.exe .
+      - run: .\msgdb-dump.exe -h
+      - run: go vet -mod=readonly ./...
+      - run: go test -mod=readonly ./...
