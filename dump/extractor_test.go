@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/kitsch-9527/msgdb-dump/crim"
@@ -484,6 +485,60 @@ func TestBuildMessageIDMap_cbsmsg(t *testing.T) {
 	t.Logf("cbsmsg.dll: %d message_id → EventEntry mappings", len(msgIDMap))
 }
 
+func TestExtractMUICRIMFromBlobs_bestVersion(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-only test")
+	}
+
+	dllPath := `C:\Windows\System32\qmgr.dll`
+	if _, err := os.Stat(dllPath); os.IsNotExist(err) {
+		t.Skipf("%s not found", dllPath)
+	}
+
+	combined, err := pe.ExtractAllFromPE(dllPath)
+	if err != nil || len(combined.CrimBlobs) == 0 {
+		t.Fatalf("PE extraction failed: %v", err)
+	}
+
+	guid := "{EF1CC15B-46C1-414E-BB95-E76B077BD51E}"
+	prov := ProviderInfo{
+		Name: "Microsoft-Windows-Bits-Client",
+		GUID: &guid,
+	}
+
+	res := ExtractSingleDLL(dllPath, []ProviderInfo{prov}, []string{"1033"}, []string{"en-US"})
+	if res == nil {
+		t.Fatal("ExtractSingleDLL returned nil")
+	}
+
+	msgs := res.MessagesByLang["en-US"]
+	if len(msgs) == 0 {
+		t.Fatal("expected non-empty messages for Bits-Client")
+	}
+
+	// Verify EID 3 picks the latest version (ver=3/2 with Transfer job / Job ID / Owner template)
+	var eid3 *PeMessage
+	for i := range msgs {
+		if msgs[i].EventID == 3 {
+			eid3 = &msgs[i]
+			break
+		}
+	}
+	if eid3 == nil {
+		t.Fatal("EID 3 message not found")
+	}
+	if !strings.Contains(eid3.Message, "Transfer job:") {
+		t.Errorf("EID 3 message should be latest version containing 'Transfer job:', got %q", eid3.Message)
+	}
+	if eid3.Parameters == nil {
+		t.Fatal("EID 3 should have template parameters")
+	}
+	// Verify parameters have jobTitle
+	if (*eid3.Parameters)["1"] != "jobTitle" {
+		t.Errorf("EID 3 param 1 should be 'jobTitle', got %q", (*eid3.Parameters)["1"])
+	}
+}
+
 // ---------------------------------------------------------------------------
 // importDLL tests
 // ---------------------------------------------------------------------------
@@ -496,7 +551,7 @@ func TestImportDLL_basic(t *testing.T) {
 
 	// Non-existent DLL (pass absolute path, aliases can be nil)
 	nonexistent := filepath.Join(tmpDir, "nonexistent.dll")
-	result := importDLL(nonexistent, nil)
+	result := importDLL(nonexistent)
 	if result != nil {
 		t.Fatal("expected nil for non-existent file")
 	}
@@ -519,7 +574,7 @@ func TestImportDLL_withSystemDLL(t *testing.T) {
 	}
 
 	// Test importing IoLogMsg.dll - a real LN DLL (0 messages, but has MUI companion)
-	result := importDLL(dllPath, nil)
+	result := importDLL(dllPath)
 	if result == nil {
 		t.Fatal("importDLL returned nil for existing file")
 	}
@@ -546,7 +601,7 @@ func TestImportDLL_esentMUI(t *testing.T) {
 		t.Skipf("%s not found", dllPath)
 	}
 
-	result := importDLL(dllPath, nil)
+	result := importDLL(dllPath)
 	if result == nil {
 		t.Fatal("importDLL returned nil")
 	}
@@ -573,97 +628,21 @@ func TestImportDLL_esentMUI(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// provider_aliases tests
-// ---------------------------------------------------------------------------
-
-func TestProviderAliasesSchema(t *testing.T) {
-	// Create in-memory DB with provider_aliases table
-	// (using the schema package)
-	db := createTestDB(t)
-	defer db.Close()
-
-	// The schema should already include provider_aliases table
-	var tableCount int
-	err := db.QueryRow(
-		"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='provider_aliases'",
-	).Scan(&tableCount)
-	if err != nil || tableCount == 0 {
-		t.Fatal("provider_aliases table not found in schema")
-	}
-
-	// Insert a test alias
-	_, err = db.Exec(
-		"INSERT INTO provider_aliases (provider_name, dll_id) VALUES ('MySQL', 1)",
-	)
-	if err != nil {
-		t.Fatalf("failed to insert alias: %v", err)
-	}
-
-	// Query it back
-	var pname string
-	var did int64
-	err = db.QueryRow("SELECT provider_name, dll_id FROM provider_aliases WHERE provider_name='MySQL'").Scan(&pname, &did)
-	if err != nil {
-		t.Fatalf("failed to query alias: %v", err)
-	}
-	if pname != "MySQL" || did != 1 {
-		t.Errorf("got (%q, %d), want (\"MySQL\", 1)", pname, did)
-	}
-}
-
-func TestProviderAliases_resolveViaJoin(t *testing.T) {
-	// Test resolving an alias through a JOIN query
-	// alias: "MySQL" → dll_id=1
-	// provider: "mysqld" → dll_id=1
-	// Expected: ("MySQL", 100) → alias → dll_id=1 → provider "mysqld" → message
-	db := createTestDB(t)
-	defer db.Close()
-
-	// Insert dll_entry
-	db.Exec("INSERT INTO dll_entries (dll_id, dll_name, dll_path) VALUES (1, 'mysqld.exe', 'C:\\mysqld.exe')")
-	db.Exec("INSERT INTO providers (provider_name, dll_id) VALUES ('mysqld', 1)")
-	db.Exec("INSERT INTO dll_messages (dll_id, lang, event_id, message) VALUES (1, 'en-US', 100, 'Login failed for user %1')")
-	db.Exec("INSERT INTO provider_aliases (provider_name, dll_id) VALUES ('MySQL', 1)")
-
-	// Resolve: ("MySQL", 100) → alias → dll_id=1 → find provider with dll_id=1 → "mysqld" → message
-	var msg string
-	err := db.QueryRow(`
-		SELECT m.message FROM dll_messages m
-		JOIN providers p ON p.dll_id = m.dll_id
-		WHERE m.event_id = 100 AND m.lang = 'en-US'
-		AND EXISTS (
-			SELECT 1 FROM provider_aliases a
-			WHERE a.dll_id = p.dll_id AND a.provider_name = 'MySQL'
-		)
-	`).Scan(&msg)
-	if err != nil {
-		t.Fatalf("alias join query failed: %v", err)
-	}
-	if msg != "Login failed for user %1" {
-		t.Errorf("got %q, want %q", msg, "Login failed for user %1")
-	}
-}
-
-// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-// createTestDB builds a test database with the full v4 schema + provider_aliases.
+// createTestDB builds a test database with the single-file v7 schema.
 func createTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatalf("open :memory: %v", err)
 	}
-	if _, err := db.Exec(schema.SchemaV4DDL); err != nil {
-		t.Fatalf("create v4 schema: %v", err)
+	if _, err := db.Exec(schema.SchemaDDL); err != nil {
+		t.Fatalf("create v7 schema: %v", err)
 	}
-	if _, err := db.Exec(schema.SchemaV4Indexes); err != nil {
+	if _, err := db.Exec(schema.SchemaIndexes); err != nil {
 		t.Fatalf("create indexes: %v", err)
-	}
-	// Add provider_aliases table
-	if _, err := db.Exec(schema.SchemaV4AliasesDDL); err != nil {
-		t.Fatalf("create aliases table: %v", err)
 	}
 	return db
 }
