@@ -588,3 +588,24 @@ func TestCreationTime(t *testing.T) {
 		t.Fatalf("unexpected creation time %q: %v", value, err)
 	}
 }
+
+// Exercise SQLite parameter binding on both sides of the writer's batch boundary.
+func TestVariantBatchRoundTrip(t *testing.T) {
+	rows := make([]VariantRow, 401)
+	empty := ""
+	for i := range rows {
+		rows[i] = VariantRow{EventID: uint32(i), Keywords: ^uint64(0), Message: "driver's message\x00末尾", LevelName: &empty}
+	}
+	path := filepath.Join(t.TempDir(), "batch.db")
+	group := makeTestVariantGroup("driver.dll", makeTestProvider("Driver", "", ""), rows)
+	if err := CreateSystemDB(path, []ProviderVariantGroup{group}, testOsInfo(), []string{"en-US"}); err != nil {
+		t.Fatal(err)
+	}
+	db := openTestDB(t, path)
+	defer db.Close()
+	var count int
+	err := db.QueryRow("SELECT COUNT(*) FROM provider_message_variants WHERE message=? AND keywords=? AND parameters IS NULL AND level_name IS NULL", rows[0].Message, "18446744073709551615").Scan(&count)
+	if err != nil || count != len(rows) {
+		t.Fatalf("round-tripped %d of %d rows: %v", count, len(rows), err)
+	}
+}

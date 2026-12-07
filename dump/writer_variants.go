@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -143,53 +145,32 @@ func providerGUIDOrEmpty(guid *string) string {
 }
 
 func insertVariantMessagesBatch(db *sql.DB, providerName, providerGUID string, dllID int64, lang string, variants []VariantRow) error {
-	if len(variants) == 0 {
-		return nil
-	}
-	const chunkSize = 400
-	for start := 0; start < len(variants); start += chunkSize {
-		end := start + chunkSize
-		if end > len(variants) {
-			end = len(variants)
-		}
-		chunk := variants[start:end]
-		stmt := "INSERT OR IGNORE INTO provider_message_variants " +
-			"(provider_name, provider_guid, lang, event_id, version, level, opcode, task, keywords, channel, message_identifier, dll_id, message, parameters, level_name, keywords_name) VALUES "
-		for i, v := range chunk {
-			if i > 0 {
-				stmt += ", "
-			}
-			var paramsJSON string
-			var hasParams bool
+	const insert = `INSERT OR IGNORE INTO provider_message_variants
+        (provider_name, provider_guid, lang, event_id, version, level, opcode, task,
+         keywords, channel, message_identifier, dll_id, message, parameters, level_name, keywords_name)
+        VALUES `
+	// Empty optional display names have historically been stored as SQL NULL.
+	const row = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''))"
+	for chunk := range slices.Chunk(variants, 400) {
+		args := make([]any, 0, len(chunk)*16)
+		for _, v := range chunk {
+			var parameters *string
 			if v.Parameters != nil {
-				b, err := json.Marshal(*v.Parameters)
+				encoded, err := json.Marshal(*v.Parameters)
 				if err != nil {
-					return fmt.Errorf("failed to marshal parameters for variant %d: %w", v.EventID, err)
+					return fmt.Errorf("marshal parameters for event %d: %w", v.EventID, err)
 				}
-				paramsJSON = string(b)
-				hasParams = true
+				text := string(encoded)
+				parameters = &text
 			}
-			stmt += fmt.Sprintf("('%s','%s','%s',%d,%d,%d,%d,%d,'%s',%d,%d,%d,'%s',%s,%s,%s)",
-				escapeSQL(providerName),
-				escapeSQL(providerGUID),
-				escapeSQL(lang),
-				v.EventID,
-				v.Version,
-				v.Level,
-				v.Opcode,
-				v.Task,
-				escapeSQL(fmt.Sprintf("%d", v.Keywords)),
-				v.Channel,
-				v.MessageID,
-				dllID,
-				escapeSQL(v.Message),
-				optStrPtr(&paramsJSON, !hasParams),
-				optStrSQL(v.LevelName),
-				optStrSQL(v.KeywordsName),
-			)
+			// Windows keyword masks may exceed SQLite's signed INTEGER range.
+			args = append(args, providerName, providerGUID, lang, v.EventID,
+				v.Version, v.Level, v.Opcode, v.Task, strconv.FormatUint(v.Keywords, 10),
+				v.Channel, v.MessageID, dllID, v.Message, parameters, v.LevelName, v.KeywordsName)
 		}
-		if _, err := db.Exec(stmt); err != nil {
-			return fmt.Errorf("failed to batch insert variants for %s/%s: %w", providerName, lang, err)
+		values := strings.TrimSuffix(strings.Repeat(row+",", len(chunk)), ",")
+		if _, err := db.Exec(insert+values, args...); err != nil {
+			return fmt.Errorf("insert variants for %s/%s: %w", providerName, lang, err)
 		}
 	}
 	return nil
@@ -251,15 +232,6 @@ func escapeSQL(s string) string {
 // optStrSQL formats an optional string for SQL: wraps in quotes if present, NULL otherwise.
 func optStrSQL(s *string) string {
 	if s == nil || *s == "" {
-		return "NULL"
-	}
-	return "'" + escapeSQL(*s) + "'"
-}
-
-// optStrPtr formats an optional string pointer for SQL.
-// If isNil is true, returns NULL; otherwise wraps in quotes.
-func optStrPtr(s *string, isNil bool) string {
-	if isNil || s == nil {
 		return "NULL"
 	}
 	return "'" + escapeSQL(*s) + "'"

@@ -1,14 +1,19 @@
 # msgdb-dump
 
-从 Windows 注册表、事件消息 DLL 及其 MUI 语言资源中提取消息模板，生成一个 SQLite 消息库。[evtx-tools](https://github.com/kitsch-9527/evtx-tools) 使用这个库把 EVTX 记录渲染为可读消息。一份库可以包含多种语言和同一事件 ID 的多个变体。
+Windows 事件日志中的记录通常只保存事件 ID 和参数。要在另一台机器上显示完整消息，还需要来源系统安装的模板和语言资源。msgdb-dump 是负责采集这些资源的 Go 工具：它读取提供程序注册信息和 PE 文件，将消息变体、参数映射及本地化文本写入一个 SQLite 文件，供离线分析时复用。[配套解析器 evtx-tools](https://github.com/kitsch-9527/evtx-tools)
+
+## 从一个消息 ID 看实现
+
+假设同一个 DLL 在英语和中文资源中都定义了消息 42。只按消息 ID 存储会丢失其中一种语言。项目在两个阶段保留这个区别：
+
+1. **读资源时保留语言。** PE 读取器按资源语言 ID 分开收集消息表。测试在内存中构造一份双语 DLL，给同一个 ID 写入 `Network` 和 `网络`，再检查提取结果。[双语资源测试](pe/messages_per_lang_live_test.go)
+2. **写库时保留变体。** SQLite 的变体键同时包含提供程序、语言和事件描述符。写入器批量绑定模板与参数，并将无符号 64 位的 keywords 掩码存为十进制文本，保留其最高位。[写入实现](dump/writer_variants.go) · [数据库格式](docs/schema.md)
 
 ## 在 Windows 上导出消息库
 
-安装 Go 1.25 或更高版本，在 PowerShell 中运行：
+安装 Go 1.25 或更高版本，从当前源码根目录在 PowerShell 中运行：
 
 ```powershell
-git clone https://github.com/kitsch-9527/msgdb-dump.git
-cd msgdb-dump
 go build -mod=readonly -o msgdb-dump.exe .
 .\msgdb-dump.exe --out-dir .\messages --lang 1033,2052
 ```
