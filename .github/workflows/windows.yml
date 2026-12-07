@@ -10,7 +10,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
-      - run: go build -mod=readonly -o msgdb-dump.exe .
+      - run: go build -mod=readonly -o msgdb-dump.exe ./cmd/msgdb-dump
       - run: .\msgdb-dump.exe -h
       - run: go vet -mod=readonly ./...
       - run: go test -mod=readonly ./...
