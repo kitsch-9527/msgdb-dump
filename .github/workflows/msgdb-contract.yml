@@ -1,0 +1,43 @@
+name: Message database compatibility
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: msgdb-dump
+      - name: Find matching companion branch or use main
+        id: companion
+        shell: bash
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          ref=refs/heads/main
+          if git check-ref-format "refs/heads/$BRANCH" && git ls-remote --exit-code https://github.com/kitsch-9527/evtx-tools.git "refs/heads/$BRANCH"; then
+            ref="refs/heads/$BRANCH"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: kitsch-9527/evtx-tools
+          ref: ${{ steps.companion.outputs.ref }}
+          path: evtx-tools
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: msgdb-dump/go.sum
+      - name: Verify writer and schema formatting
+        shell: bash
+        working-directory: msgdb-dump
+        run: |
+          files=$(gofmt -l schema/schema.go schema/schema_test.go dump/types.go dump/writer_variants.go dump/writer_sys_test.go dump/evtx_contract_test.go)
+          if [[ -n "$files" ]]; then echo "$files"; exit 1; fi
+      - run: python evtx-tools/ci/test-msgdb.py msgdb-dump

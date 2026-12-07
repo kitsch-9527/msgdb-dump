@@ -35,7 +35,7 @@ func importDLLDir(dir string) []*DLLImportResult {
 			continue
 		}
 		fullPath := filepath.Join(dir, entry.Name())
-		result := importDLL(fullPath, nil)
+		result := importDLL(fullPath)
 		if result != nil && len(result.MessagesByLang["en-US"]) > 0 {
 			results = append(results, result)
 		}
@@ -46,7 +46,7 @@ func importDLLDir(dir string) []*DLLImportResult {
 // importDLL extracts message table data from a single DLL file.
 // Returns a DLLImportResult with the provider name derived from the DLL filename.
 // If the LN DLL has no messages, tries the en-US MUI companion.
-func importDLL(dllPath string, aliases map[string]string) *DLLImportResult {
+func importDLL(dllPath string) *DLLImportResult {
 	if _, err := os.Stat(dllPath); os.IsNotExist(err) {
 		return nil
 	}
@@ -86,9 +86,8 @@ func importDLL(dllPath string, aliases map[string]string) *DLLImportResult {
 }
 
 // mergeImportResults merges DLLImportResult entries into the existing DllGroup list.
-// Each result creates or reuses a DllGroup, adds a provider entry, stores messages,
-// and registers provider_aliases for aliased names.
-func mergeImportResults(groups []DllGroup, imports []*DLLImportResult, aliases map[string]string) []DllGroup {
+// Each result creates or reuses a DllGroup, adds a provider entry and stores messages.
+func mergeImportResults(groups []DllGroup, imports []*DLLImportResult) []DllGroup {
 	if len(imports) == 0 {
 		return groups
 	}
@@ -156,54 +155,6 @@ func mergeImportResults(groups []DllGroup, imports []*DLLImportResult, aliases m
 	}
 
 	return groups
-}
-
-// collectImportAliases builds the provider_aliases map from import results
-// and explicit CLI alias mappings.
-//
-// For each imported DLL, creates an alias from the CLI-specified name
-// (if provided) to the DLL-derived provider name.
-//
-// Returns a map: alias_name → canonical_provider_name
-func collectImportAliases(imports []*DLLImportResult, cliAliases map[string]string) map[string]string {
-	aliases := make(map[string]string)
-	for _, imp := range imports {
-		if imp.ProviderName == "" {
-			continue
-		}
-		// CLI alias overrides auto-detection
-		if alias, ok := cliAliases[imp.DLLName]; ok && alias != "" {
-			aliases[alias] = imp.ProviderName
-		}
-		// Also add the base name as an alias for itself
-		// (needed when EVTX provider_name exactly matches the DLL stem)
-	}
-	return aliases
-}
-
-// parseAliasFlag parses the --alias flag value into a map.
-// Format: "MySQL=mysqld,MSSQLSERVER=sqlservr"
-func parseAliasFlag(flagVal string) map[string]string {
-	if flagVal == "" {
-		return nil
-	}
-	result := make(map[string]string)
-	pairs := strings.Split(flagVal, ",")
-	for _, pair := range pairs {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		kv := strings.SplitN(pair, "=", 2)
-		if len(kv) != 2 || kv[0] == "" || kv[1] == "" {
-			continue
-		}
-		result[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
-	}
-	if len(result) == 0 {
-		return nil
-	}
-	return result
 }
 
 // formatImportSummary prints a human-readable summary of imported DLLs.

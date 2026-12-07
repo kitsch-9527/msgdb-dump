@@ -26,4 +26,4 @@ require (
 	modernc.org/token v1.1.0 // indirect
 )
 
-replace github.com/kitsch-9527/wcorefx => ../wcorefx
+replace github.com/kitsch-9527/wcorefx => ../../go/wcorefx

@@ -1,4 +1,4 @@
-﻿package crim
+package crim
 
 import (
 	"encoding/binary"
@@ -66,15 +66,60 @@ func ParseCRIMHeader(data []byte) (*CRIMHeader, error) {
 //	+36:4 unknown_count (skip)
 //	+40:4 unknown_offset (skip)
 //	+44:4 flags (skip)
+//
+// VariantKey is the 8-tuple identity for a Message Variant (CONTEXT.md: Variant Identity).
+// Two EventEntry records with the same Key are the same Variant (redundant WEVT duplication);
+// otherwise they are distinct Variants that must both be retained (e.g. TxR vs AppContainer for EID=11).
+type VariantKey struct {
+	EventID   uint16
+	Version   uint8
+	Channel   uint8
+	Level     uint8
+	Opcode    uint8
+	Task      uint16
+	Keywords  uint64
+	MessageID uint32
+}
+
+// Key returns the Variant Identity for this EventEntry.
+func (e EventEntry) Key() VariantKey {
+	return VariantKey{
+		EventID:   e.EventID,
+		Version:   e.Version,
+		Channel:   e.Channel,
+		Level:     e.Level,
+		Opcode:    e.Opcode,
+		Task:      e.Task,
+		Keywords:  e.Keywords,
+		MessageID: e.MessageID,
+	}
+}
+
+// DeduplicateVariants collapses entries whose VariantKey is identical, preserving
+// the first occurrence. Distinct Keys (e.g. TxR vs AppContainer) are all retained.
+func DeduplicateVariants(entries []EventEntry) []EventEntry {
+	seen := make(map[VariantKey]struct{}, len(entries))
+	result := make([]EventEntry, 0, len(entries))
+	for _, e := range entries {
+		k := e.Key()
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		result = append(result, e)
+	}
+	return result
+}
+
 type EventEntry struct {
-	EventID     uint16
-	Version     uint8
-	Channel     uint8
-	Level       uint8
-	Opcode      uint8
-	Task        uint16
-	Keywords    uint64
-	MessageID   uint32
+	EventID        uint16
+	Version        uint8
+	Channel        uint8
+	Level          uint8
+	Opcode         uint8
+	Task           uint16
+	Keywords       uint64
+	MessageID      uint32
 	TemplateOffset *uint32
 	OpcodeOffset   *uint32
 	LevelOffset    *uint32
@@ -133,7 +178,6 @@ func ParseEVNTBlock(data []byte, pos int) []EventEntry {
 	}
 	return events
 }
-
 
 // readCRIMString reads a CRIM-sized UTF-16LE string at offset.
 func readCRIMString(data []byte, offset int) string {
@@ -310,14 +354,199 @@ func ParseVMAPBlock(data []byte, pos int) (string, map[uint32]string) {
 	return mapName, entries
 }
 
+// resolveVMAPString resolves an encoded string offset using a string table.
+// The encoded offset is a full RT_MESSAGETABLE message ID from the 0xDn
+// string-table families: high byte 0xD0 / 0xD1 / 0xD2 identifies the table
+// (e.g. 0xD1000001 = Ntfs "VolumeCorruptionActionState" entry 0, 0xD0000007 =
+// Kernel-Processor-Power "MapIdleImplementation"), low bits = entry index.
+// The string table is keyed by the full message ID (see pe.ExtractAllFromPE).
+//
+// Returns the resolved string or an empty string if resolution fails.
+func resolveVMAPString(encodedOffset uint32, stringTable map[uint32]string) string {
+	if stringTable == nil {
+		return ""
+	}
+	// Only 0xDn string-table families are string references; anything else is
+	// a plain CRIM string offset handled by the caller.
+	if encodedOffset>>24&0xF0 != 0xD0 {
+		return ""
+	}
+	// Look up by the full encoded ID (table family + index).
+	if str, ok := stringTable[encodedOffset]; ok {
+		return str
+	}
+	return ""
+}
+
+// ParseMAPSVMAPBlock parses a VMAP sub-block inside a MAPS block.
+//
+// MAPS VMAP sub-block layout (relative to the CRIM blob start):
+//
+//	+0:4  "VMAP" signature
+//	+4:4  block size
+//	+8:4  map name string offset (alloc-prefixed UTF-16, e.g. "Pop:MapSleepReason")
+//	+12:4 unknown (usually 0)
+//	+16:4 entryCount
+//	+20:  entries, each 8 bytes: (u32 value, u32 string reference)
+//
+// ParseMAPSVMAPBlock parses a VMAP sub-block inside a MAPS block.
+//
+// MAPS VMAP sub-block layout (relative to the CRIM blob start):
+//
+//	+0:4  "VMAP" signature
+//	+4:4  block size
+//	+8:4  map name string offset (alloc-prefixed UTF-16, e.g. "Pop:MapSleepReason")
+//	+12:4 unknown (usually 0)
+//	+16:4 entryCount
+//	+20:  entries, each 8 bytes: (u32 value, u32 string reference)
+//
+// The per-entry string reference is a 0xDn-encoded full message ID into the
+// provider's RT_MESSAGETABLE string-table families (high byte 0xD0/0xD1/0xD2,
+// e.g. 0xD1000001 = Ntfs VolumeCorruptionActionState value 0; 0xD200xxxx =
+// Kernel-Power string tables).
+func ParseMAPSVMAPBlock(data []byte, pos int, stringTable map[uint32]string) (string, map[uint32]string) {
+	if pos+20 > len(data) || string(data[pos:pos+4]) != "VMAP" {
+		return "", nil
+	}
+	entryCount := int(binary.LittleEndian.Uint32(data[pos+16 : pos+20]))
+	if entryCount <= 0 || entryCount > 4096 {
+		return "", nil
+	}
+
+	// Map name at +8: alloc-prefixed UTF-16 string
+	mapName := ""
+	if nameOff := int(binary.LittleEndian.Uint32(data[pos+8 : pos+12])); nameOff > 0 {
+		mapName = readCRIMString(data, nameOff)
+	}
+
+	entries := make(map[uint32]string, entryCount)
+	for i := 0; i < entryCount; i++ {
+		entryOff := pos + 20 + i*8
+		if entryOff+8 > len(data) {
+			break
+		}
+		val := binary.LittleEndian.Uint32(data[entryOff : entryOff+4])
+		ref := binary.LittleEndian.Uint32(data[entryOff+4 : entryOff+8])
+		name := ""
+		// 0xDn-encoded reference: high nibble 0xD → string table ID
+		if ref>>24&0xF0 == 0xD0 {
+			name = resolveVMAPString(ref, stringTable)
+		} else if ref > 0 {
+			// Fallback: treat as a direct CRIM string offset
+			name = readCRIMString(data, int(ref))
+		}
+		if name != "" {
+			entries[val] = name
+		}
+	}
+
+	return mapName, entries
+}
+
+// ParseMAPSBMAPBlock parses a BMAP sub-block inside a MAPS block.
+//
+// Layout mirrors VMAP: +8 = map name offset, +16 = entryCount, +20 = entries.
+func ParseMAPSBMAPBlock(data []byte, pos int, stringTable map[uint32]string) (string, map[uint64]string) {
+	if pos+20 > len(data) || string(data[pos:pos+4]) != "BMAP" {
+		return "", nil
+	}
+	entryCount := int(binary.LittleEndian.Uint32(data[pos+16 : pos+20]))
+	if entryCount <= 0 || entryCount > 4096 {
+		return "", nil
+	}
+
+	mapName := ""
+	if nameOff := int(binary.LittleEndian.Uint32(data[pos+8 : pos+12])); nameOff > 0 {
+		mapName = readCRIMString(data, nameOff)
+	}
+
+	entries := make(map[uint64]string, entryCount)
+	for i := 0; i < entryCount; i++ {
+		entryOff := pos + 20 + i*8
+		if entryOff+8 > len(data) {
+			break
+		}
+		bitPos := uint64(binary.LittleEndian.Uint32(data[entryOff : entryOff+4]))
+		ref := binary.LittleEndian.Uint32(data[entryOff+4 : entryOff+8])
+		name := ""
+		if ref>>24&0xF0 == 0xD0 {
+			name = resolveVMAPString(ref, stringTable)
+		} else if ref > 0 {
+			name = readCRIMString(data, int(ref))
+		}
+		if name != "" {
+			entries[bitPos] = name
+		}
+	}
+
+	return mapName, entries
+}
+
+// ParseMAPSBlock parses a MAPS container block, returning VMAP and BMAP maps.
+// The MAPS block contains sub-block offsets relative to CRIM resource start.
+func ParseMAPSBlock(data []byte, pos int) (map[string]map[uint32]string, map[string]map[uint64]string) {
+	return ParseMAPSBlockWithStrings(data, pos, nil)
+}
+
+// ParseMAPSBlockWithStrings parses a MAPS container block with a string table
+// for resolving 0xD2-encoded string references in VMAP entries.
+func ParseMAPSBlockWithStrings(data []byte, pos int, stringTable map[uint32]string) (map[string]map[uint32]string, map[string]map[uint64]string) {
+	if pos+12 > len(data) || string(data[pos:pos+4]) != "MAPS" {
+		return nil, nil
+	}
+	totalSize := int(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+	subCount := int(binary.LittleEndian.Uint32(data[pos+8 : pos+12]))
+	if subCount <= 0 || subCount > 256 || pos+totalSize > len(data) {
+		return nil, nil
+	}
+
+	valueMaps := make(map[string]map[uint32]string)
+	bitMaps := make(map[string]map[uint64]string)
+
+	for i := 0; i < subCount; i++ {
+		off := pos + 12 + i*4
+		if off+4 > len(data) {
+			break
+		}
+		subOff := int(binary.LittleEndian.Uint32(data[off : off+4]))
+		if subOff+4 > len(data) {
+			continue
+		}
+		sig := string(data[subOff : subOff+4])
+		switch sig {
+		case "VMAP":
+			name, entries := ParseMAPSVMAPBlock(data, subOff, stringTable)
+			if name != "" && len(entries) > 0 {
+				valueMaps[name] = entries
+			}
+		case "BMAP":
+			name, entries := ParseMAPSBMAPBlock(data, subOff, stringTable)
+			if name != "" && len(entries) > 0 {
+				bitMaps[name] = entries
+			}
+		}
+	}
+	return valueMaps, bitMaps
+}
+
 // ParseBMAPBlock parses a BMAP block, returns (map_name, bit_position→display_name).
 // TTBLParam is one parameter from a TEMP descriptor.
 //
 // Index is 1-based (corresponds to %1, %2, ... in the message template).
 // Name is the parameter name from the CRIM string table.
+// MapRef is the CRIM-relative offset of the VMAP/BMAP block this parameter
+// uses for value display resolution (0 = no map). This is the compiled form
+// of the manifest's <data name="..." map="..."/> association.
 type TTBLParam struct {
-	Index int
-	Name  string
+	Index  int
+	Name   string
+	MapRef uint32
+	// InType/OutType are the TDH enum bytes from the descriptor +4:4 field
+	// ((OutType<<8)|InType): e.g. InType 0x14=HEXINT32, 0x0D=BOOLEAN,
+	// 0x0A=UINT64, 0x12=HEXINT32-out, 0x20=HRESULT-out. Captured for typed
+	// rendering (R10).
+	InType  uint8
+	OutType uint8
 }
 
 // ParseTTBLBlock parses a TTBL (template table) block from CRIM data.
@@ -365,14 +594,30 @@ func ParseTTBLBlock(data []byte, pos int) map[uint32][]TTBLParam {
 			continue
 		}
 
-		// Parse item descriptors (20 bytes each, name offset at bytes 16-19)
+		// Parse item descriptors (20 bytes each):
+		//   +0:4  flags
+		//   +4:4  (OutType<<8)|InType (0x0808=u32, 0x0A0A=u64, 0x0D0D=bool)
+		//   +8:4  map reference: CRIM-relative offset of VMAP/BMAP block (0 = none)
+		//   +12:4 unknown (observed 0 or 1)
+		//   +16:4 parameter name string offset
 		params := make([]TTBLParam, 0, itemDescCount)
 		for idx := 0; idx < itemDescCount; idx++ {
 			dOff := itemsOffset + idx*20
 			nameOff := int(binary.LittleEndian.Uint32(data[dOff+16 : dOff+20]))
+			mapRef := binary.LittleEndian.Uint32(data[dOff+8 : dOff+12])
+			if mapRef != 0 && !isMapBlockSig(data, mapRef) {
+				// Not a recognized map block — ignore the reference.
+				mapRef = 0
+			}
 			if nameOff > 0 && nameOff < len(data) {
 				if name := readCRIMString(data, nameOff); name != "" {
-					params = append(params, TTBLParam{Index: idx + 1, Name: name})
+					params = append(params, TTBLParam{
+						Index:   idx + 1,
+						Name:    name,
+						MapRef:  mapRef,
+						InType:  data[dOff+4],
+						OutType: data[dOff+5],
+					})
 				}
 			}
 		}
@@ -410,6 +655,17 @@ func isAlphaNumDashSpace(s string) bool {
 	return true
 }
 
+// isMapBlockSig reports whether the 4 bytes at the given CRIM-relative offset
+// are a VMAP or BMAP block signature (valid map reference targets).
+func isMapBlockSig(data []byte, off uint32) bool {
+	o := int(off)
+	if o+4 > len(data) {
+		return false
+	}
+	sig := string(data[o : o+4])
+	return sig == "VMAP" || sig == "BMAP"
+}
+
 // ProviderData holds all extracted data for one provider from a CRIM blob.
 //
 // Mirrors the Rust CrimProviderData struct exactly, including value_maps
@@ -427,13 +683,30 @@ type ProviderData struct {
 	TemplateParams   map[uint32][]TTBLParam
 	ValueMaps        map[string]map[uint32]string
 	BitMaps          map[string]map[uint64]string
+	// MapRefsByOffset maps a CRIM-relative VMAP/BMAP block offset to its
+	// parsed name and kind. Used to resolve TTBLParam.MapRef references to
+	// the named map (e.g. param "Reason" → VMAP "Pop:PowerStateEvent").
+	MapRefsByOffset map[uint32]MapRefInfo
+}
+
+// MapRefInfo describes one VMAP/BMAP block referenced from a template item.
+type MapRefInfo struct {
+	Name     string
+	IsBitmap bool
 }
 
 // ParseProviderData parses all provider data from a CRIM blob for a
 // specific GUID.
 //
 // Returns nil if the GUID is not found or data is invalid.
+// ParseProviderData parses provider data from a CRIM blob for a specific GUID.
 func ParseProviderData(data []byte, guid string) *ProviderData {
+	return ParseProviderDataWithStrings(data, guid, nil)
+}
+
+// ParseProviderDataWithStrings parses provider data with a string table for
+// resolving 0xD2-encoded references in VMAP blocks.
+func ParseProviderDataWithStrings(data []byte, guid string, stringTable map[uint32]string) *ProviderData {
 	if len(data) < 16 || string(data[:4]) != "CRIM" {
 		return nil
 	}
@@ -498,6 +771,7 @@ func ParseProviderData(data []byte, guid string) *ProviderData {
 						result.ValueMaps = make(map[string]map[uint32]string)
 					}
 					result.ValueMaps[name] = entries
+					result.recordMapRef(uint32(elemOff), name, false)
 				}
 			case "BMAP":
 				name, entries := ParseBMAPBlock(data, elemOff)
@@ -506,6 +780,26 @@ func ParseProviderData(data []byte, guid string) *ProviderData {
 						result.BitMaps = make(map[string]map[uint64]string)
 					}
 					result.BitMaps[name] = entries
+					result.recordMapRef(uint32(elemOff), name, true)
+				}
+			case "MAPS":
+				// Parse MAPS block using the special MAPS sub-block format
+				vmaps, bmaps := ParseMAPSBlockWithStrings(data, elemOff, stringTable)
+				for name, entries := range vmaps {
+					if result.ValueMaps == nil {
+						result.ValueMaps = make(map[string]map[uint32]string)
+					}
+					result.ValueMaps[name] = entries
+				}
+				for name, entries := range bmaps {
+					if result.BitMaps == nil {
+						result.BitMaps = make(map[string]map[uint64]string)
+					}
+					result.BitMaps[name] = entries
+				}
+				// Record sub-block offsets so TTBLParam.MapRef can resolve names.
+				for off, info := range ParseMAPSNames(data, elemOff) {
+					result.recordMapRef(off, info.Name, info.IsBitmap)
 				}
 			}
 		}
@@ -514,6 +808,61 @@ func ParseProviderData(data []byte, guid string) *ProviderData {
 	}
 
 	return nil
+}
+
+// recordMapRef stores a VMAP/BMAP block offset → name mapping (first wins).
+func (pd *ProviderData) recordMapRef(off uint32, name string, isBitmap bool) {
+	if name == "" {
+		return
+	}
+	if pd.MapRefsByOffset == nil {
+		pd.MapRefsByOffset = make(map[uint32]MapRefInfo)
+	}
+	if _, exists := pd.MapRefsByOffset[off]; !exists {
+		pd.MapRefsByOffset[off] = MapRefInfo{Name: name, IsBitmap: isBitmap}
+	}
+}
+
+// ParseMAPSNames parses a MAPS container and returns each sub-block's
+// CRIM-relative offset mapped to its name and kind. Used to resolve
+// TTBLParam.MapRef references (TEMP item +8 field).
+func ParseMAPSNames(data []byte, pos int) map[uint32]MapRefInfo {
+	result := make(map[uint32]MapRefInfo)
+	if pos+12 > len(data) || string(data[pos:pos+4]) != "MAPS" {
+		return result
+	}
+	subCount := int(binary.LittleEndian.Uint32(data[pos+8 : pos+12]))
+	if subCount <= 0 || subCount > 65536 {
+		return result
+	}
+	for i := 0; i < subCount; i++ {
+		offPos := pos + 12 + i*4
+		if offPos+4 > len(data) {
+			break
+		}
+		subOff := binary.LittleEndian.Uint32(data[offPos : offPos+4])
+		o := int(subOff)
+		if o+20 > len(data) {
+			continue
+		}
+		sig := string(data[o : o+4])
+		var isBitmap bool
+		switch sig {
+		case "VMAP":
+			isBitmap = false
+		case "BMAP":
+			isBitmap = true
+		default:
+			continue
+		}
+		nameOff := int(binary.LittleEndian.Uint32(data[o+8 : o+12]))
+		name := readCRIMString(data, nameOff)
+		if name == "" {
+			continue
+		}
+		result[subOff] = MapRefInfo{Name: name, IsBitmap: isBitmap}
+	}
+	return result
 }
 
 func ParseBMAPBlock(data []byte, pos int) (string, map[uint64]string) {
@@ -545,4 +894,3 @@ func ParseBMAPBlock(data []byte, pos int) (string, map[uint64]string) {
 	}
 	return mapName, entries
 }
-

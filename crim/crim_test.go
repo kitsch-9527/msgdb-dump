@@ -199,6 +199,66 @@ func le64(v uint64) []byte {
 
 // ========== ParseTTBLBlock tests ==========
 
+// TestParseTTBLBlock_intype_outtype — R10: the TEMP item descriptor +4:4
+// field carries (OutType<<8)|InType with TDH enum values; both bytes must be
+// captured on TTBLParam for typed rendering downstream.
+func TestParseTTBLBlock_intype_outtype(t *testing.T) {
+	enc0 := encodeCRIMString("ErrorCode")
+
+	var data []byte
+	data = append(data, []byte("TTBL")...)
+	data = append(data, le32(0)...) // size placeholder
+	data = append(data, le32(1)...) // temp_count = 1
+
+	tempStart := len(data) // = 12
+	data = append(data, []byte("TEMP")...)
+	data = append(data, le32(0)...) // temp_size placeholder
+	data = append(data, le32(2)...) // item_desc_count = 2
+	data = append(data, le32(2)...) // item_name_count
+	data = append(data, le32(0)...) // items_offset placeholder
+	data = append(data, make([]byte, 20)...)
+
+	itemsOff := len(data)
+	copy(data[tempStart+16:tempStart+20], le32(uint32(itemsOff)))
+
+	nameOff := itemsOff + 40
+	enc1 := encodeCRIMString("Enabled")
+	// Descriptor 0: InType=0x14 (HEXINT32), OutType=0x12 (HEXINT32 out)
+	desc0 := make([]byte, 20)
+	desc0[4] = 0x14
+	desc0[5] = 0x12
+	copy(desc0[16:20], le32(uint32(nameOff)))
+	data = append(data, desc0...)
+	// Descriptor 1: InType=0x0D (BOOLEAN), OutType=0x0D — R10 field evidence
+	desc1 := make([]byte, 20)
+	desc1[4] = 0x0D
+	desc1[5] = 0x0D
+	copy(desc1[16:20], le32(uint32(nameOff+len(enc0))))
+	data = append(data, desc1...)
+
+	data = append(data, enc0...)
+	data = append(data, enc1...)
+
+	tempSize := uint32(len(data) - tempStart)
+	copy(data[tempStart+4:tempStart+8], le32(tempSize))
+	copy(data[4:8], le32(uint32(len(data))))
+
+	result := ParseTTBLBlock(data, 0)
+	params, ok := result[uint32(tempStart)]
+	if !ok {
+		t.Fatal("missing TEMP entry")
+	}
+	if len(params) != 2 {
+		t.Fatalf("got %d params, want 2", len(params))
+	}
+	if params[0].InType != 0x14 || params[0].OutType != 0x12 {
+		t.Errorf("params[0] in/out = %#x/%#x, want 0x14/0x12", params[0].InType, params[0].OutType)
+	}
+	if params[1].InType != 0x0D || params[1].OutType != 0x0D {
+		t.Errorf("params[1] in/out = %#x/%#x, want 0x0D/0x0D", params[1].InType, params[1].OutType)
+	}
+}
+
 func TestParseTTBLBlock_basic(t *testing.T) {
 	data := buildRawTTBLBlock(0, "SubjectUserSid", "SubjectUserName")
 
