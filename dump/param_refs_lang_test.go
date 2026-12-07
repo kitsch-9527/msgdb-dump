@@ -81,11 +81,14 @@ func TestExtractParamMessagesByLang_MsobjsLive(t *testing.T) {
 	if len(en) == 0 {
 		t.Fatal("en-US param messages empty")
 	}
-	if len(zh) == 0 {
-		t.Fatal("zh-CN param messages empty — MUI companion not extracted")
-	}
 	if strings.TrimSpace(en[1833]) != "Impersonation" {
 		t.Errorf("en 1833 = %q, want Impersonation", en[1833])
+	}
+	mui := filepath.Join(filepath.Dir(path), "zh-CN", "msobjs.dll.mui")
+	if _, err := os.Stat(mui); os.IsNotExist(err) {
+		t.Skip("Simplified Chinese language pack is not installed")
+	} else if err != nil {
+		t.Fatal(err)
 	}
 	if zh[1833] == "" || zh[1833] == en[1833] {
 		t.Errorf("zh 1833 should be localized, got %q", zh[1833])
